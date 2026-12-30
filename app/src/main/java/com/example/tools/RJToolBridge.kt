@@ -8,7 +8,6 @@ import java.io.File
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
-import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.lastOrNull
 import kotlinx.coroutines.withContext
@@ -23,6 +22,18 @@ object RJToolBridge {
         Python.getInstance().getModule("bridge")
     } catch (_: Throwable) {
         null
+    }
+
+    private fun parseResult(json: String): ToolJsonResult = try {
+        val o = JSONObject(json)
+        ToolJsonResult(
+            ok = o.optBoolean("ok", false),
+            count = o.optInt("count", 0),
+            log = o.optString("log", ""),
+            message = o.optString("message", ""),
+        )
+    } catch (_: Throwable) {
+        ToolJsonResult(false, 0, "", "Invalid JSON")
     }
 
     fun unpackPakFlow(
@@ -41,10 +52,10 @@ object RJToolBridge {
                     outputDir.absolutePath,
                     temp,
                 ).toString()
-                val parsed = ToolJsonResult.fromJsonString(json)
-                emit(TaskProgress(100, 100, "Done", files.first().name, parsed))
+                emit(TaskProgress(100, 100, "Done", files.first().name, parseResult(json)))
                 return@flow
-            } catch (_: Throwable) { }
+            } catch (_: Throwable) {
+            }
         }
         PakTool.unpackPakFiles(files, outputDir, options).collect { emit(it) }
     }.flowOn(Dispatchers.IO)
@@ -72,10 +83,10 @@ object RJToolBridge {
                     idx,
                     temp,
                 ).toString()
-                val parsed = ToolJsonResult.fromJsonString(json)
-                emit(TaskProgress(100, 100, "Done", "", parsed))
+                emit(TaskProgress(100, 100, "Done", "", parseResult(json)))
                 return@flow
-            } catch (_: Throwable) { }
+            } catch (_: Throwable) {
+            }
         }
         PakTool.repackPakFiles(
             originalPaks = originalPaks,
@@ -104,10 +115,10 @@ object RJToolBridge {
                     temp,
                     tolerant,
                 ).toString()
-                val parsed = ToolJsonResult.fromJsonString(json)
-                emit(TaskProgress(100, 100, "Done", files.first().name, parsed))
+                emit(TaskProgress(100, 100, "Done", files.first().name, parseResult(json)))
                 return@flow
-            } catch (_: Throwable) { }
+            } catch (_: Throwable) {
+            }
         }
         LuaTool.decompileLuaFiles(files, outputDir, tolerant).collect { emit(it) }
     }.flowOn(Dispatchers.IO)
@@ -127,13 +138,13 @@ object RJToolBridge {
                     files.first().absolutePath,
                     outputDir.absolutePath,
                     temp,
-                    options.strength.name,
+                    "MEDIUM",
                     options.toString(),
                 ).toString()
-                val parsed = ToolJsonResult.fromJsonString(json)
-                emit(TaskProgress(100, 100, "Done", files.first().name, parsed))
+                emit(TaskProgress(100, 100, "Done", files.first().name, parseResult(json)))
                 return@flow
-            } catch (_: Throwable) { }
+            } catch (_: Throwable) {
+            }
         }
         LuaTool.compileLuaFiles(files, outputDir, options).collect { emit(it) }
     }.flowOn(Dispatchers.IO)
@@ -148,14 +159,15 @@ object RJToolBridge {
             try {
                 val temp = File(outputDir, ".tmp").apply { mkdirs() }.absolutePath
                 return@withContext bridge.callAttr("unpack_pak", inputDir, outputDir, temp).toString()
-            } catch (_: Throwable) { }
+            } catch (_: Throwable) {
+            }
         }
         val json = parseOptionsJson(options)
-            ?: return@withContext ToolJsonResult(false, 0, "", "Invalid JSON options").toJsonString()
+            ?: return@withContext ToolJsonResult(false, 0, "", "Invalid JSON").toJsonString()
         val opts = PakUnpackOptions.fromJson(json)
         val files = collectInputs(inputDir, ".pak")
         val final = unpackPakFlow(files, File(outputDir), opts).lastOrNull()
-        (final?.result ?: ToolJsonResult(false, 0, "", "No result emitted")).toJsonString()
+        (final?.result ?: ToolJsonResult(false, 0, "", "No result")).toJsonString()
     }
 
     suspend fun android_repack_pak(
@@ -169,7 +181,8 @@ object RJToolBridge {
             try {
                 val temp = File(outputPak).parentFile?.resolve(".tmp")?.apply { mkdirs() }?.absolutePath ?: "/tmp"
                 return@withContext bridge.callAttr("repack_pak", inputDir, editedDir, outputPak, indexCsv, temp).toString()
-            } catch (_: Throwable) { }
+            } catch (_: Throwable) {
+            }
         }
         val origPaks = if (inputDir.isBlank()) emptyList() else collectInputs(inputDir, ".pak")
         val mode = if (indexCsv.isNotBlank()) PakCustomMode.INDEX else PakCustomMode.EDITED
@@ -179,7 +192,7 @@ object RJToolBridge {
         val outDir = if (hasExplicitPakName) outPath.parentFile ?: File(".") else outPath
         val explicitFile = if (hasExplicitPakName) outPath else null
         val final = repackPakFlow(origPaks, File(editedDir), outDir, csvFile, mode, explicitFile).lastOrNull()
-        (final?.result ?: ToolJsonResult(false, 0, "", "No result emitted")).toJsonString()
+        (final?.result ?: ToolJsonResult(false, 0, "", "No result")).toJsonString()
     }
 
     suspend fun android_decompile_lua(
@@ -192,11 +205,12 @@ object RJToolBridge {
             try {
                 val temp = File(outputDir, ".tmp").apply { mkdirs() }.absolutePath
                 return@withContext bridge.callAttr("decompile_lua", inputDir, outputDir, temp, tolerant).toString()
-            } catch (_: Throwable) { }
+            } catch (_: Throwable) {
+            }
         }
         val files = collectInputs(inputDir, ".lua")
         val final = decompileLuaFlow(files, File(outputDir), tolerant).lastOrNull()
-        (final?.result ?: ToolJsonResult(false, 0, "", "No result emitted")).toJsonString()
+        (final?.result ?: ToolJsonResult(false, 0, "", "No result")).toJsonString()
     }
 
     suspend fun android_compile_lua(
@@ -208,15 +222,16 @@ object RJToolBridge {
         if (bridge != null) {
             try {
                 val temp = File(outputDir, ".tmp").apply { mkdirs() }.absolutePath
-                return@withContext bridge.callAttr("compile_lua", inputDir, outputDir, temp, "", options).toString()
-            } catch (_: Throwable) { }
+                return@withContext bridge.callAttr("compile_lua", inputDir, outputDir, temp, "MEDIUM", options).toString()
+            } catch (_: Throwable) {
+            }
         }
         val json = parseOptionsJson(options)
-            ?: return@withContext ToolJsonResult(false, 0, "", "Invalid JSON options").toJsonString()
+            ?: return@withContext ToolJsonResult(false, 0, "", "Invalid JSON").toJsonString()
         val opts = LuaCompileOptions.fromJson(json)
         val files = collectInputs(inputDir, ".lua")
         val final = compileLuaFlow(files, File(outputDir), opts).lastOrNull()
-        (final?.result ?: ToolJsonResult(false, 0, "", "No result emitted")).toJsonString()
+        (final?.result ?: ToolJsonResult(false, 0, "", "No result")).toJsonString()
     }
 
     private fun parseOptionsJson(raw: String): JSONObject? =
@@ -238,13 +253,7 @@ object RJToolBridge {
         }
     }
 
-    fun emptyErrorFlow(message: String): Flow<TaskProgress> = flowOf(
-        TaskProgress(
-            current = 0,
-            total = 100,
-            stage = "Error",
-            fileName = "",
-            result = ToolJsonResult(ok = false, count = 0, log = message, message = message),
-        )
-    )
+    fun emptyErrorFlow(message: String): Flow<TaskProgress> = flow {
+        emit(TaskProgress(0, 100, "Error", "", ToolJsonResult(false, 0, message, message)))
+    }
 }
