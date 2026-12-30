@@ -1,0 +1,13 @@
+{
+  "python_version": "3.11",
+  "mode": "open_plain",
+  "extract_packages": [],
+  "entrypoint": "rjloader.py",
+  "modules": [
+    "rjloader.py",
+    "core.py",
+    "pak.py",
+    "lua.py"
+  ],
+  "notes": "Open, unencrypted Python core for RJTool. No rjcore payload, no base64 loader, no native libx.so guard."
+}

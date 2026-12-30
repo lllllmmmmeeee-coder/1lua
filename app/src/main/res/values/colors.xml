@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="accent">#0B7A68</color>
+    <color name="accent_soft">#E2F2EE</color>
+    <color name="canvas">#F4F6F7</color>
+    <color name="surface">#FFFFFF</color>
+    <color name="ink">#16191D</color>
+    <color name="muted">#687078</color>
+    <color name="border">#DDE2E5</color>
+    <color name="danger">#B3261E</color>
+</resources>

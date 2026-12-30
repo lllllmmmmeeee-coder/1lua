@@ -1,0 +1,6 @@
+{
+  "name": "RJTool Open",
+  "description": "Open, unencrypted Kotlin and Jetpack Compose rebuild of RJTool for Unreal PAK unpacking/repacking and Lua bytecode decompiling/compiling.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
