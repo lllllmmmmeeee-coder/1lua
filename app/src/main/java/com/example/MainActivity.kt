@@ -1,6 +1,7 @@
 package com.example
 
 import android.Manifest
+import android.content.Context
 import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
@@ -34,6 +35,8 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.chaquo.python.Python
+import com.chaquo.python.android.AndroidPlatform
 import com.example.ui.AppScreen
 import com.example.ui.CheckScreen
 import com.example.ui.HomeScreen
@@ -50,6 +53,10 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        appContext = applicationContext
+        if (!Python.isStarted()) {
+            Python.start(AndroidPlatform(applicationContext))
+        }
         enableEdgeToEdge()
         setContent {
             val state by viewModel.uiState.collectAsStateWithLifecycle()
@@ -65,6 +72,11 @@ class MainActivity : ComponentActivity() {
     override fun onResume() {
         super.onResume()
         viewModel.refreshStorageStatus()
+    }
+
+    companion object {
+        lateinit var appContext: Context
+            private set
     }
 }
 
