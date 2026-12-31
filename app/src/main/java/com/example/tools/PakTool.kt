@@ -78,6 +78,12 @@ object PakTool {
         val startedNs = System.nanoTime()
         val logs = StringBuilder()
         var totalExtracted = 0
+        var nonEmptyExtracted = 0
+        var emptyLegitEntries = 0
+        var failedEntries = 0
+        var luaBytecodeCount = 0
+        var luaSourceCount = 0
+        var invalidLuaCount = 0
         val totalScale = (files.size.coerceAtLeast(1)) * 100
 
         fun log(line: String) {
@@ -134,15 +140,31 @@ object PakTool {
                             return@forEachIndexed
                         }
                         val parent = outFile.parentFile
-                            ?: throw IOException("Entry has no parent directory: ${entry.name}")
-                        StorageHelper.ensureDirectory(parent).getOrThrow()
+                        if (parent == null) {
+                            failedEntries++
+                            log("[FAIL] ${entry.name}: Entry has no parent directory")
+                            return@forEachIndexed
+                        }
 
-                        // Extract entry via streaming temp file -> atomic replace.
+                        // Extract entry via streaming temp file -> strict size/header verification -> atomic replace.
                         val tempOut = File(parent, ".${outFile.name}.${System.nanoTime()}.tmp")
                         try {
-                            BufferedOutputStream(FileOutputStream(tempOut, false), IO_BUFFER_SIZE).use { bos ->
-                                extractEntryToStream(raf, entry, bos)
+                            StorageHelper.ensureDirectory(parent).getOrThrow()
+                            val writtenBytes = BufferedOutputStream(FileOutputStream(tempOut, false), IO_BUFFER_SIZE).use { bos ->
+                                val bytes = extractEntryToStream(raf, entry, bos)
+                                bos.flush()
+                                bytes
                             }
+
+                            if (writtenBytes != entry.uncompSize) {
+                                throw IOException(
+                                    "Size mismatch: extracted $writtenBytes B, expected ${entry.uncompSize} B"
+                                )
+                            }
+                            if (entry.uncompSize > 0L && tempOut.length() == 0L) {
+                                throw IOException("Extracted file is unexpectedly empty (expected ${entry.uncompSize} B)")
+                            }
+
                             if (outFile.exists() && !StorageHelper.safeDelete(outFile)) {
                                 throw IOException("Cannot replace output file: ${outFile.absolutePath}")
                             }
@@ -150,28 +172,56 @@ object PakTool {
                                 tempOut.copyTo(outFile, overwrite = true)
                                 StorageHelper.safeDelete(tempOut)
                             }
-                        } catch (t: Throwable) {
-                            StorageHelper.safeDelete(tempOut)
-                            throw t
-                        }
 
-                        // Optionally decompile extracted Lua bytecode into a companion file so original bytecode is preserved.
-                        if (options.decompileLua &&
-                            normalized.lowercase().endsWith(".lua") &&
-                            hasLuaSignature(outFile)
-                        ) {
-                            val decompTarget = File(parent, "${outFile.nameWithoutExtension}.decompiled.lua")
-                            try {
-                                val outcome = LuaTool.decompileSingleFile(outFile, decompTarget, options.tolerant)
-                                log("[LUA] ${decompTarget.name}: ${outcome.summary}")
-                            } catch (ce: CancellationException) {
-                                throw ce
-                            } catch (e: Exception) {
-                                log("[WARN] Lua decompile skipped for ${outFile.name}: ${e.message}")
+                            totalExtracted++
+                            if (outFile.length() > 0L) {
+                                nonEmptyExtracted++
+                            } else {
+                                emptyLegitEntries++
+                                log("[WARN] ${entry.name}: Legitimate 0-byte archive entry")
                             }
+
+                            // Verify extracted Lua content headers honestly (never rename or fake files).
+                            if (normalized.lowercase().endsWith(".lua") && outFile.length() > 0L) {
+                                val sniff = LuaBytecodeParser.sniffFileHeader(outFile)
+                                when {
+                                    sniff.isLuaBytecode -> {
+                                        luaBytecodeCount++
+                                        if (options.decompileLua) {
+                                            val decompTarget = File(parent, "${outFile.nameWithoutExtension}.decompiled.lua")
+                                            try {
+                                                val outcome = LuaTool.decompileSingleFile(outFile, decompTarget, options.tolerant)
+                                                log("[LUA] ${decompTarget.name}: ${outcome.summary}")
+                                            } catch (ce: CancellationException) {
+                                                throw ce
+                                            } catch (e: Exception) {
+                                                log("[WARN] Lua decompile skipped for ${outFile.name}: ${e.message}")
+                                            }
+                                        }
+                                    }
+                                    sniff.isLuaJit -> {
+                                        invalidLuaCount++
+                                        log("[WARN] ${entry.name}: LuaJIT bytecode detected (${outFile.length()} B); not Lua 5.1-5.4")
+                                    }
+                                    sniff.isBinaryNonLua -> {
+                                        invalidLuaCount++
+                                        log("[WARN] ${entry.name}: binary/non-Lua data (${outFile.length()} B) — verify encryption/compression")
+                                    }
+                                    else -> luaSourceCount++
+                                }
+                            }
+                        } catch (ce: CancellationException) {
+                            StorageHelper.safeDelete(tempOut)
+                            throw ce
+                        } catch (oom: OutOfMemoryError) {
+                            StorageHelper.safeDelete(tempOut)
+                            throw oom
+                        } catch (e: Exception) {
+                            StorageHelper.safeDelete(tempOut)
+                            failedEntries++
+                            log("[FAIL] ${entry.name}: ${e.message ?: e.javaClass.simpleName}")
                         }
 
-                        totalExtracted++
                         if (entryIdx == filtered.lastIndex || entryIdx % 10 == 0) {
                             val pct = ((entryIdx + 1) * 100) / filtered.size.coerceAtLeast(1)
                             emit(
@@ -188,16 +238,35 @@ object PakTool {
                 }
             }
 
-            val message = "Unpacked $totalExtracted file(s) to ${outputRootDir.absolutePath}"
-            log("[DONE] $message")
+            log(
+                "[STATS] nonEmpty=$nonEmptyExtracted, empty=$emptyLegitEntries, failed=$failedEntries, " +
+                    "luaBytecode=$luaBytecodeCount, luaSource=$luaSourceCount, invalidLua=$invalidLuaCount"
+            )
+            val ok = nonEmptyExtracted > 0
+            val message = if (ok) {
+                buildString {
+                    append("Unpacked ").append(nonEmptyExtracted).append(" file(s)")
+                    if (failedEntries > 0) append(" ($failedEntries failed)")
+                    if (emptyLegitEntries > 0) append(" ($emptyLegitEntries empty)")
+                    append(" to ").append(outputRootDir.absolutePath)
+                }
+            } else {
+                "Failed to extract valid non-empty files (0 extracted, $emptyLegitEntries empty, $failedEntries failed)"
+            }
+            log(if (ok) "[DONE] $message" else "[ERROR] $message")
             emit(
                 TaskProgress(
                     current = totalScale,
                     total = totalScale,
-                    stage = "Done",
+                    stage = if (ok) "Done" else "Error",
                     fileName = "",
                     elapsedSeconds = elapsed(startedNs),
-                    result = ToolJsonResult(ok = true, count = totalExtracted, log = logs.toString(), message = message),
+                    result = ToolJsonResult(
+                        ok = ok,
+                        count = nonEmptyExtracted,
+                        log = logs.toString(),
+                        message = message,
+                    ),
                 )
             )
         } catch (ce: CancellationException) {
@@ -205,15 +274,15 @@ object PakTool {
         } catch (oom: OutOfMemoryError) {
             Log.e(TAG, "Out of memory unpacking PAK", oom)
             log("[ERROR] OutOfMemoryError: ${oom.message ?: "Insufficient memory"}")
-            emitError(logs.toString(), totalExtracted, "Out of memory while unpacking PAK", elapsed(startedNs))?.let { emit(it) }
+            emitError(logs.toString(), nonEmptyExtracted, "Out of memory while unpacking PAK", elapsed(startedNs))?.let { emit(it) }
         } catch (e: SecurityException) {
             Log.e(TAG, "Permission error unpacking PAK", e)
             log("[ERROR] SecurityException: ${e.message}")
-            emitError(logs.toString(), totalExtracted, e.message ?: "Storage permission denied", elapsed(startedNs))?.let { emit(it) }
+            emitError(logs.toString(), nonEmptyExtracted, e.message ?: "Storage permission denied", elapsed(startedNs))?.let { emit(it) }
         } catch (e: Exception) {
             Log.e(TAG, "Unpack failed", e)
             log("[ERROR] ${e.message ?: e.javaClass.simpleName}")
-            emitError(logs.toString(), totalExtracted, e.message ?: "PAK unpack failed", elapsed(startedNs))?.let { emit(it) }
+            emitError(logs.toString(), nonEmptyExtracted, e.message ?: "PAK unpack failed", elapsed(startedNs))?.let { emit(it) }
         }
     }.flowOn(Dispatchers.IO)
 
@@ -517,10 +586,14 @@ object PakTool {
         if (relPos == -1 || scanStart + relPos + FOOTER_SIZE > fileLen) {
             throw IllegalArgumentException("Valid PAK footer magic 0x${PAK_MAGIC.toUInt().toString(16).uppercase()} not found")
         }
+        // UE4 v7+ places bEncryptedIndex (1 byte) immediately before the 4-byte magic.
         val buf = ByteBuffer.wrap(tail, relPos + 4, 20).order(ByteOrder.LITTLE_ENDIAN)
         val version = buf.int
         val indexOffset = buf.long
         val indexSize = buf.long
+        if (version >= 7 && relPos >= 1 && tail[relPos - 1].toInt() == 1) {
+            throw IllegalStateException("PAK index is encrypted (UE4 v$version); AES decryption key is required")
+        }
         if (indexOffset < 0L || indexSize < 0L || indexSize > MAX_INDEX_BYTES || indexOffset > fileLen - indexSize) {
             throw IllegalArgumentException("Invalid PAK index bounds (offset=$indexOffset, size=$indexSize, fileLen=$fileLen)")
         }
@@ -589,32 +662,51 @@ object PakTool {
         return PakIndex(mountPoint, entries)
     }
 
-    private fun extractEntryToStream(raf: RandomAccessFile, entry: PakEntry, out: OutputStream) {
+    private fun extractEntryToStream(raf: RandomAccessFile, entry: PakEntry, out: OutputStream): Long {
         if (entry.encrypted) {
-            throw IllegalStateException("Entry '${entry.name}' is encrypted; open mode supports unencrypted PAKs")
+            throw IllegalStateException("Entry '${entry.name}' is encrypted; decryption key is required")
         }
         val fileLen = raf.length()
-        when (entry.compMethod) {
+        if (entry.uncompSize == 0L && entry.compSize == 0L) {
+            return 0L
+        }
+        return when (entry.compMethod) {
             COMPRESS_NONE -> {
                 var start = entry.pos + INLINE_HEADER_SIZE
                 if (start < 0L || entry.uncompSize > fileLen - start) {
                     start = entry.pos
                 }
                 if (start < 0L || entry.uncompSize > fileLen - start) {
-                    throw IOException("Entry '${entry.name}' exceeds archive bounds")
+                    throw IOException("Entry '${entry.name}' exceeds archive bounds (pos=${entry.pos}, size=${entry.uncompSize}, fileLen=$fileLen)")
                 }
+                val checkSha = entry.sha1.any { it != 0.toByte() }
+                val digest = if (checkSha) MessageDigest.getInstance("SHA-1") else null
                 raf.seek(start)
-                copyBounded(raf, out, entry.uncompSize)
+                val written = copyBounded(raf, out, entry.uncompSize, digest)
+                if (digest != null && !digest.digest().contentEquals(entry.sha1)) {
+                    throw IOException("SHA-1 mismatch extracting '${entry.name}' — data may be encrypted or corrupt")
+                }
+                written
             }
             COMPRESS_ZLIB -> {
+                var totalOut = 0L
                 if (entry.blocks.isNotEmpty()) {
-                    for ((bStart, bEnd) in entry.blocks) {
-                        val len = bEnd - bStart
-                        if (len < 0L || len > fileLen - bStart) {
-                            throw IOException("Compressed block out of bounds in '${entry.name}'")
+                    for ((rawStart, rawEnd) in entry.blocks) {
+                        val len = rawEnd - rawStart
+                        if (len < 0L) {
+                            throw IOException("Invalid negative compressed block length in '${entry.name}'")
                         }
-                        raf.seek(bStart)
-                        inflateBounded(raf, out, len)
+                        // Support both absolute block offsets (UE4 v4) and entry-relative offsets (UE4 v7+).
+                        val absStart = if (rawStart < entry.pos && entry.pos + rawEnd <= fileLen) {
+                            entry.pos + rawStart
+                        } else {
+                            rawStart
+                        }
+                        if (absStart < 0L || len > fileLen - absStart) {
+                            throw IOException("Compressed block [$rawStart, $rawEnd] out of bounds in '${entry.name}'")
+                        }
+                        raf.seek(absStart)
+                        totalOut += inflateBounded(raf, out, len)
                     }
                 } else {
                     val start = entry.pos + INLINE_HEADER_SIZE
@@ -622,30 +714,41 @@ object PakTool {
                         throw IOException("Compressed entry '${entry.name}' exceeds archive bounds")
                     }
                     raf.seek(start)
-                    inflateBounded(raf, out, entry.compSize)
+                    totalOut = inflateBounded(raf, out, entry.compSize)
                 }
+                totalOut
             }
             else -> throw UnsupportedOperationException("Unsupported compression method ${entry.compMethod} in '${entry.name}'")
         }
     }
 
-    private fun copyBounded(raf: RandomAccessFile, out: OutputStream, byteCount: Long) {
+    private fun copyBounded(
+        raf: RandomAccessFile,
+        out: OutputStream,
+        byteCount: Long,
+        digest: MessageDigest? = null,
+    ): Long {
         val buffer = ByteArray(IO_BUFFER_SIZE)
         var remaining = byteCount
+        var written = 0L
         while (remaining > 0L) {
             val toRead = minOf(remaining, buffer.size.toLong()).toInt()
             val n = raf.read(buffer, 0, toRead)
-            if (n == -1) throw IOException("Unexpected EOF reading uncompressed PAK entry")
+            if (n == -1) throw IOException("Unexpected EOF reading uncompressed PAK entry (missing $remaining B)")
             out.write(buffer, 0, n)
+            digest?.update(buffer, 0, n)
             remaining -= n
+            written += n
         }
+        return written
     }
 
-    private fun inflateBounded(raf: RandomAccessFile, out: OutputStream, compressedLength: Long) {
+    private fun inflateBounded(raf: RandomAccessFile, out: OutputStream, compressedLength: Long): Long {
         val inflater = Inflater()
         val inBuf = ByteArray(IO_BUFFER_SIZE)
         val outBuf = ByteArray(IO_BUFFER_SIZE)
         var remaining = compressedLength
+        var totalProduced = 0L
         try {
             while (!inflater.finished()) {
                 if (inflater.needsInput()) {
@@ -662,11 +765,15 @@ object PakTool {
                 val produced = inflater.inflate(outBuf)
                 if (produced > 0) {
                     out.write(outBuf, 0, produced)
+                    totalProduced += produced
+                } else if (!inflater.finished() && !inflater.needsInput()) {
+                    throw DataFormatException("Stalled zlib stream in PAK entry")
                 }
             }
             if (!inflater.finished()) {
                 throw DataFormatException("Truncated zlib stream in PAK entry")
             }
+            return totalProduced
         } finally {
             inflater.end()
         }

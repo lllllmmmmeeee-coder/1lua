@@ -411,8 +411,9 @@ class RJToolCoreTest {
             }
             assertTrue("Output should stay small and bounded, got $charsWritten chars", charsWritten in 100..65_536)
             val text = normalizeText(outFile.readText(Charsets.UTF_8))
-            assertTrue("Expected spilled temp '_t0' in output:\n$text", text.contains("_t0"))
-            assertTrue("Expected spilled temp '_t2' in output:\n$text", text.contains("_t2"))
+            assertTrue("Expected single temp table 'local _t = {}' in output:\n$text", text.contains("local _t = {}"))
+            assertTrue("Expected spilled temp '_t[0]' in output:\n$text", text.contains("_t[0]"))
+            assertTrue("Expected spilled temp '_t[2]' in output:\n$text", text.contains("_t[2]"))
             assertTrue("Expected 'seed' literal in output", text.contains("seed"))
             assertTrue("Expected 'return' statement in output", text.contains("return"))
         } finally {
@@ -602,6 +603,222 @@ class RJToolCoreTest {
                 options = LuaCompileOptions(),
             ).last().result
             assertFalse("Bytecode input must be rejected by compiler", badRes?.ok == true)
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun luaCompilesFunctionWithMoreThan200LocalsPreservingExactBehavior() = runBlocking {
+        val root = createTempDirectory("rjtool_lua_260_locals").toFile()
+        try {
+            val expectedSum = (1..260).sum()
+            val script = buildString {
+                appendLine("local function bigFn()")
+                for (i in 1..260) {
+                    appendLine("  local v$i = $i")
+                }
+                appendLine("  local tbl = { v210 = 99 }")
+                appendLine("  local shadowResult = 0")
+                appendLine("  do")
+                appendLine("    local v205 = 1000")
+                appendLine("    shadowResult = v205")
+                appendLine("  end")
+                appendLine("  local function readClosure()")
+                appendLine("    v250 = v250 + 5")
+                appendLine("    return v250")
+                appendLine("  end")
+                appendLine("  local cVal = readClosure()")
+                appendLine("  v250 = v250 - 5")
+                val sumExpr = (1..260).joinToString(" + ") { "v$it" }
+                appendLine("  local total = $sumExpr")
+                appendLine("  return total + tbl.v210 + shadowResult + cVal")
+                appendLine("end")
+                appendLine("return bigFn()")
+            }
+            val srcFile = File(root, "big_locals.lua").apply { writeText(script, Charsets.UTF_8) }
+            val outDir = File(root, "compiled")
+
+            val res = LuaTool.compileLuaFiles(
+                files = listOf(srcFile),
+                outputDir = outDir,
+                options = LuaCompileOptions(stripDebug = false, verifyBytecode = true, emitDisassembly = false),
+            ).last().result
+
+            assertTrue("Expected >200 locals script to compile cleanly: $res", res?.ok == true)
+            assertTrue("Expected loweredLocals note in log:\n${res?.log}", res?.log?.contains("loweredLocals=") == true)
+
+            val bytecode = File(outDir, "big_locals.lua").readBytes()
+            val globals = JsePlatform.standardGlobals()
+            val result = globals.load(ByteArrayInputStream(bytecode), "@big_locals.lua", "b", globals).call().toint()
+            val expected = expectedSum + 99 + 1000 + 255
+            assertEquals("Executed bytecode must return exact value", expected, result)
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun luaDecompilerKeepsMoreThan200DebugLocalsUnderLuaLimit() {
+        fun encodeABx(op: Int, a: Int, bx: Int): Int =
+            (op and 0x3F) or ((a and 0xFF) shl 6) or ((bx and 0x3FFFF) shl 14)
+
+        fun encodeABC(op: Int, a: Int, b: Int, c: Int): Int =
+            (op and 0x3F) or ((a and 0xFF) shl 6) or ((c and 0x1FF) shl 14) or ((b and 0x1FF) shl 23)
+
+        val localCount = 230
+        val code = IntArray(localCount + 1)
+        val consts = ArrayList<LuaBytecodeParser.LuaConst>(localCount)
+        val locals = ArrayList<LuaBytecodeParser.LuaLocalDesc>(localCount)
+        for (i in 0 until localCount) {
+            code[i] = encodeABx(1 /* LOADK */, i, i)
+            consts.add(LuaBytecodeParser.LuaConst.FloatNum((i + 1).toDouble()))
+            locals.add(LuaBytecodeParser.LuaLocalDesc("lv_$i", startPc = 1, endPc = localCount + 1))
+        }
+        code[localCount] = encodeABC(31 /* RETURN */, 0, 2, 0)
+
+        val proto = LuaBytecodeParser.LuaPrototype(
+            source = "",
+            lineDefined = 1,
+            lastLineDefined = 300,
+            numParams = 0,
+            isVararg = 0,
+            maxStackSize = localCount + 2,
+            code = code,
+            constants = consts,
+            upvalues = emptyList(),
+            protos = emptyList(),
+            lineInfo = IntArray(0),
+            locals = locals,
+            upvalueNames = emptyList(),
+        )
+        val header = LuaBytecodeParser.LuaHeader(
+            major = 5, minor = 2, format = 0, littleEndian = true,
+            intSize = 4, sizeTSize = 4, instrSize = 4, integerSize = 4, numberSize = 8, headerLength = 18,
+        )
+        val decompiled = normalizeText(LuaDecompiler.decompile(LuaBytecodeParser.LuaChunk(header, proto), "many.lua"))
+        assertTrue("Expected overflow table 'local _L = {}' in output", decompiled.contains("local _L = {}"))
+        val localDecls = decompiled.lineSequence().count { it.trimStart().startsWith("local ") }
+        assertTrue("Emitted local declarations ($localDecls) must stay strictly < 200", localDecls < 200)
+        // Must compile cleanly via LuaJ without hitting >200 local variables.
+        val compiled = LuaTool.compileSingleBytes(decompiled.toByteArray(Charsets.UTF_8))
+        assertTrue(LuaTool.isLuaBytecode(compiled))
+    }
+
+    @Test
+    fun pakUnpackRejectsEmptyOnlyAndCorruptEntriesNeverReportingFalseSuccess() = runBlocking {
+        val root = createTempDirectory("rjtool_pak_empty_corrupt").toFile()
+        try {
+            // 1. Archive containing ONLY a 0-byte file must NOT report ok=true.
+            val emptyEdit = File(root, "empty_edit").apply { mkdirs() }
+            File(emptyEdit, "empty.lua").writeBytes(ByteArray(0))
+            val emptyPak = File(root, "only_empty.pak")
+            PakTool.buildPakArchive(null, emptyEdit, emptyPak, emptyMap(), PakCustomMode.EDITED, {})
+
+            val emptyRes = PakTool.unpackPakFiles(listOf(emptyPak), File(root, "out_empty"), PakUnpackOptions()).last().result
+            assertNotNull(emptyRes)
+            assertFalse("Unpacking only 0-byte entries must NOT claim ok=true: $emptyRes", emptyRes!!.ok)
+            assertEquals(0, emptyRes.count)
+
+            // 2. Archive with valid Lua + binary-garbage .lua flags invalidLua cleanly.
+            val mixedEdit = File(root, "mixed_edit").apply { mkdirs() }
+            File(mixedEdit, "valid.lua").writeBytes(LuaTool.compileSingleBytes("return 7".toByteArray(Charsets.UTF_8)))
+            File(mixedEdit, "fake.lua").writeBytes(byteArrayOf(0x00, 0x01, 0x02, 0x03, 0xFF.toByte(), 0x7F))
+            val mixedPak = File(root, "mixed.pak")
+            PakTool.buildPakArchive(null, mixedEdit, mixedPak, emptyMap(), PakCustomMode.EDITED, {})
+
+            val mixedOut = File(root, "out_mixed")
+            val mixedRes = PakTool.unpackPakFiles(listOf(mixedPak), mixedOut, PakUnpackOptions(decompileLua = false)).last().result
+            assertNotNull(mixedRes)
+            assertTrue("Expected non-empty extraction to succeed: $mixedRes", mixedRes!!.ok)
+            assertTrue("Expected invalidLua=1 diagnostic in log:\n${mixedRes.log}", mixedRes.log.contains("invalidLua=1"))
+            assertTrue("Expected valid.lua non-empty", File(mixedOut, pathOf("mixed", "valid.lua")).length() > 0L)
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun fullPakToLuaModifyRecompileRepackRoundTrip() = runBlocking {
+        val root = createTempDirectory("rjtool_full_integration").toFile()
+        try {
+            val initialSrc = "local base = 100\nlocal bonus = 23\nreturn base + bonus"
+            val initialBytecode = LuaTool.compileSingleBytes(initialSrc.toByteArray(Charsets.UTF_8), chunkName = "@score.lua")
+
+            val seedDir = File(root, "seed").apply { mkdirs() }
+            File(seedDir, pathOf("scripts", "score.lua")).apply {
+                parentFile?.mkdirs()
+                writeBytes(initialBytecode)
+            }
+            File(seedDir, pathOf("meta", "info.txt")).apply {
+                parentFile?.mkdirs()
+                writeText("rjtool_integration_payload_".repeat(16), Charsets.UTF_8)
+            }
+
+            // 1. Pack initial real PAK.
+            val origPak = File(root, "original.pak")
+            val packedCount = PakTool.buildPakArchive(null, seedDir, origPak, emptyMap(), PakCustomMode.EDITED, {})
+            assertEquals(2, packedCount)
+
+            // 2. Unpack & decompile Lua.
+            val unpackDir = File(root, "unpacked")
+            val unpackRes = PakTool.unpackPakFiles(
+                files = listOf(origPak),
+                outputRootDir = unpackDir,
+                options = PakUnpackOptions(luaOnly = false, decompileLua = true, tolerant = true),
+            ).last().result
+            assertTrue("Initial unpack failed: $unpackRes", unpackRes?.ok == true)
+            assertEquals(2, unpackRes?.count)
+
+            val extractedLua = File(unpackDir, pathOf("original", "scripts", "score.lua"))
+            val extractedInfo = File(unpackDir, pathOf("original", "meta", "info.txt"))
+            val decompLua = File(unpackDir, pathOf("original", "scripts", "score.decompiled.lua"))
+            assertEquals("Extracted Lua size must match original", initialBytecode.size.toLong(), extractedLua.length())
+            assertTrue("Extracted info must be non-empty", extractedInfo.length() > 0L)
+            assertTrue("Extracted Lua must have \\x1bLua header", LuaBytecodeParser.sniffFileHeader(extractedLua).isLuaBytecode)
+            assertTrue("Decompiled companion must exist", decompLua.isFile && decompLua.length() > 0L)
+            val decompText = decompLua.readText(Charsets.UTF_8)
+            assertTrue("Decompiled Lua should contain 100 and 23:\n$decompText", decompText.contains("100") && decompText.contains("23"))
+
+            // 3. Modify Lua & recompile.
+            val editedSrc = File(root, pathOf("edit_src", "score.lua")).apply {
+                parentFile?.mkdirs()
+                writeText("local base = 200\nlocal bonus = 55\nreturn base + bonus", Charsets.UTF_8)
+            }
+            val compiledDir = File(root, pathOf("EDITTED", "scripts"))
+            val compileRes = LuaTool.compileLuaFiles(
+                files = listOf(editedSrc),
+                outputDir = compiledDir,
+                options = LuaCompileOptions(stripDebug = false, verifyBytecode = true, emitDisassembly = false),
+            ).last().result
+            assertTrue("Recompile failed: ${compileRes?.log}", compileRes?.ok == true)
+
+            // 4. Repack into modified.pak preserving meta/info.txt from original.pak.
+            val modifiedPak = File(root, "modified.pak")
+            val repackRes = PakTool.repackPakFiles(
+                originalPaks = listOf(origPak),
+                editedDir = File(root, "EDITTED"),
+                outputDir = root,
+                indexCsvFile = null,
+                mode = PakCustomMode.EDITED,
+                explicitOutputFile = modifiedPak,
+            ).last().result
+            assertTrue("Repack failed: $repackRes", repackRes?.ok == true)
+            assertTrue(modifiedPak.isFile && modifiedPak.length() > 0L)
+
+            // 5. Re-unpack modified.pak and verify BOTH entries + execute modified Lua bytecode.
+            val verifyDir = File(root, "verify_unpack")
+            val verifyRes = PakTool.unpackPakFiles(listOf(modifiedPak), verifyDir, PakUnpackOptions()).last().result
+            assertTrue("Verify unpack failed: $verifyRes", verifyRes?.ok == true)
+            assertEquals(2, verifyRes?.count)
+
+            val finalLua = File(verifyDir, pathOf("modified", "scripts", "score.lua"))
+            val finalInfo = File(verifyDir, pathOf("modified", "meta", "info.txt"))
+            assertEquals("Preserved meta/info.txt must match exactly", extractedInfo.readText(Charsets.UTF_8), finalInfo.readText(Charsets.UTF_8))
+
+            val globals = JsePlatform.standardGlobals()
+            val retVal = globals.load(ByteArrayInputStream(finalLua.readBytes()), "@score.lua", "b", globals).call().toint()
+            assertEquals("Modified Lua inside repacked PAK must return 255", 255, retVal)
         } finally {
             root.deleteRecursively()
         }

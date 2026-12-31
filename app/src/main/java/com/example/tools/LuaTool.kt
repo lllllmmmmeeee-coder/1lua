@@ -236,8 +236,13 @@ object LuaTool {
                     }
 
                     completed++
+                    val loweredNote = if (stats.loweredLocals > 0) {
+                        ", loweredLocals=${stats.loweredLocals}"
+                    } else {
+                        ""
+                    }
                     val msg = "[LUA] Compiled ${file.name} -> ${stats.bytesWritten} B " +
-                        "(protos=${stats.prototypeCount}, instrs=${stats.instructionCount}, strip=${options.stripDebug}, verified=${stats.verified})"
+                        "(protos=${stats.prototypeCount}, instrs=${stats.instructionCount}, strip=${options.stripDebug}, verified=${stats.verified}$loweredNote)"
                     log(msg)
                     emit(
                         TaskProgress(
@@ -313,6 +318,7 @@ object LuaTool {
         val verified: Boolean,
         val instructionCount: Int,
         val prototypeCount: Int,
+        val loweredLocals: Int = 0,
     )
 
     private fun compileSingleFile(
@@ -343,9 +349,25 @@ object LuaTool {
         }
 
         val chunkName = "@${src.name}"
-        val proto = BufferedInputStream(FileInputStream(src), STREAM_BUFFER_BYTES).use { stream ->
-            skipUtf8BomIfPresent(stream)
-            SafeLuaC.compile(stream, chunkName)
+        var loweredLocals = 0
+        val proto = try {
+            BufferedInputStream(FileInputStream(src), STREAM_BUFFER_BYTES).use { stream ->
+                skipUtf8BomIfPresent(stream)
+                SafeLuaC.compile(stream, chunkName)
+            }
+        } catch (err: Exception) {
+            if (!LuaLocalLimitLowerer.isLocalLimitError(err.message)) throw err
+            // Re-compile after packing ONLY overflow (>150 active) locals into a function-scoped
+            // table (`local __rj_fN = {}`) — preserves semantics, closures, order, and line numbers.
+            val rawSource = BufferedInputStream(FileInputStream(src), STREAM_BUFFER_BYTES).use { stream ->
+                skipUtf8BomIfPresent(stream)
+                stream.readBytes().toString(Charsets.UTF_8)
+            }
+            val lowered = LuaLocalLimitLowerer.lower(rawSource)
+            if (lowered.loweredVariables <= 0) throw err
+            loweredLocals = lowered.loweredVariables
+            Log.i(TAG, "Lowered ${lowered.loweredVariables} overflow local(s) in ${src.name} across ${lowered.framesCreated} frame(s)")
+            SafeLuaC.compile(ByteArrayInputStream(lowered.source.toByteArray(Charsets.UTF_8)), chunkName)
         }
 
         // Stream compiled bytecode directly to sibling temp file (no ByteArrayOutputStream).
@@ -400,6 +422,7 @@ object LuaTool {
             verified = verified,
             instructionCount = instrCount,
             prototypeCount = protoCount,
+            loweredLocals = loweredLocals,
         )
     }
 
@@ -425,7 +448,14 @@ object LuaTool {
         if (cleanBytes.isEmpty()) {
             throw IllegalArgumentException("Lua source file is empty after BOM: $chunkName")
         }
-        val proto = SafeLuaC.compile(ByteArrayInputStream(cleanBytes), chunkName)
+        val proto = try {
+            SafeLuaC.compile(ByteArrayInputStream(cleanBytes), chunkName)
+        } catch (err: Exception) {
+            if (!LuaLocalLimitLowerer.isLocalLimitError(err.message)) throw err
+            val lowered = LuaLocalLimitLowerer.lower(cleanBytes.toString(Charsets.UTF_8))
+            if (lowered.loweredVariables <= 0) throw err
+            SafeLuaC.compile(ByteArrayInputStream(lowered.source.toByteArray(Charsets.UTF_8)), chunkName)
+        }
 
         val out = ByteArrayOutputStream()
         // Emit standard little-endian Lua 5.2 bytecode for broad compatibility (LuaJ, luac 5.2, unluac).

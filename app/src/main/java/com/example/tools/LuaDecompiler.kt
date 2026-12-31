@@ -247,7 +247,12 @@ object LuaDecompiler {
         val regCount = proto.maxStackSize.coerceAtLeast(16)
         val regs = arrayOfNulls<String>(regCount)
         val declaredLocals = BooleanArray(regCount)
-        val declaredTemps = BooleanArray(regCount)
+        val declaredLocalNames = arrayOfNulls<String>(regCount)
+        val declaredLocalEndPc = IntArray(regCount) { -1 }
+        var tempTableDeclared = false
+        var overflowTableDeclared = false
+        var emittedRealLocals = proto.numParams.coerceAtLeast(0)
+        val maxRealLocals = 170
 
         // Precompute estimated register slots once per prototype (O(N) instead of O(N^2)).
         val localCount = proto.locals.size
@@ -260,17 +265,25 @@ object LuaDecompiler {
             }
             active
         }
+        // Stable mapping from local descriptor index -> emitted identifier (real or _L[idx]).
+        val localBindingName = HashMap<Int, String>()
 
-        fun localName(reg: Int, pc: Int): String? {
-            if (localCount == 0) return null
+        fun findLocalIndex(reg: Int, pc: Int): Int {
+            if (localCount == 0) return -1
             for (i in 0 until localCount) {
                 if (localRegs[i] == reg) {
                     val loc = proto.locals[i]
                     val start = (loc.startPc - 1).coerceAtLeast(0)
-                    if (pc in start..loc.endPc) return loc.name
+                    if (pc in start..loc.endPc) return i
                 }
             }
-            return null
+            return -1
+        }
+
+        fun localName(reg: Int, pc: Int): String? {
+            val idx = findLocalIndex(reg, pc)
+            if (idx < 0) return null
+            return localBindingName[idx] ?: proto.locals[idx].name
         }
 
         fun slotName(reg: Int): String = "r$reg"
@@ -306,38 +319,93 @@ object LuaDecompiler {
             proto.upvalueNames.getOrNull(idx)?.takeIf { it.isNotBlank() }
                 ?: if (idx == 0 && minor >= 2) "_ENV" else "upval_$idx"
 
+        // Pick non-colliding table names for spilled temporaries (_t) and overflow locals (_L).
+        val allLocalNames = proto.locals.mapTo(HashSet()) { it.name }
+        var tempTableName = "_t"
+        while (tempTableName in allLocalNames) tempTableName += "_"
+        var overflowTableName = "_L"
+        while (overflowTableName in allLocalNames || overflowTableName == tempTableName) overflowTableName += "_"
+
+        fun ensureTempTable() {
+            if (!tempTableDeclared) {
+                out.append(pad)
+                out.append("local ")
+                out.append(tempTableName)
+                out.appendLine(" = {}")
+                tempTableDeclared = true
+                emittedRealLocals++
+            }
+        }
+
+        fun ensureOverflowTable() {
+            if (!overflowTableDeclared) {
+                out.append(pad)
+                out.append("local ")
+                out.append(overflowTableName)
+                out.appendLine(" = {}")
+                overflowTableDeclared = true
+                emittedRealLocals++
+            }
+        }
+
         fun assignReg(reg: Int, expr: String, pc: Int) {
             if (reg !in regs.indices) return
-            val targetName = varName(reg, pc)
-            val isRealLocal = reg >= proto.numParams && (localName(reg, pc) != null)
-            if (isRealLocal) {
-                if (!declaredLocals[reg]) {
+            val locIdx = if (reg >= proto.numParams) findLocalIndex(reg, pc) else -1
+            if (locIdx >= 0) {
+                val locDesc = proto.locals[locIdx]
+                val existingBinding = localBindingName[locIdx]
+                if (existingBinding != null) {
                     out.append(pad)
-                    out.append("local ")
-                    out.append(targetName)
+                    out.append(existingBinding)
                     out.append(" = ")
                     out.appendLine(expr)
-                    declaredLocals[reg] = true
+                    regs[reg] = existingBinding
+                } else if (declaredLocals[reg] && declaredLocalEndPc[reg] in 0 until pc) {
+                    // Safely reuse the dead local slot belonging to the same register instead of
+                    // emitting a brand-new `local` declaration that wastes one of Lua's 200 slots.
+                    val reused = declaredLocalNames[reg]!!
+                    localBindingName[locIdx] = reused
+                    declaredLocalEndPc[reg] = locDesc.endPc
+                    out.append(pad)
+                    out.append(reused)
+                    out.append(" = ")
+                    out.appendLine(expr)
+                    regs[reg] = reused
+                } else if (emittedRealLocals >= maxRealLocals) {
+                    // Overflow beyond Lua's safe active-local budget: pack into a single shared
+                    // function-scoped table (`local _L = {}`) preserving exact closure semantics.
+                    ensureOverflowTable()
+                    val overflowExpr = "$overflowTableName[$locIdx]"
+                    localBindingName[locIdx] = overflowExpr
+                    out.append(pad)
+                    out.append(overflowExpr)
+                    out.append(" = ")
+                    out.appendLine(expr)
+                    regs[reg] = overflowExpr
                 } else {
+                    val targetName = locDesc.name
+                    localBindingName[locIdx] = targetName
+                    declaredLocals[reg] = true
+                    declaredLocalNames[reg] = targetName
+                    declaredLocalEndPc[reg] = locDesc.endPc
+                    emittedRealLocals++
                     out.append(pad)
+                    out.append("local ")
                     out.append(targetName)
                     out.append(" = ")
                     out.appendLine(expr)
+                    regs[reg] = targetName
                 }
-                regs[reg] = targetName
             } else if (expr.length > MAX_REG_EXPR_CHARS) {
-                // Spill large/nested expressions into a reusable temp local to guarantee O(1)
-                // register string size and avoid exponential 2^N string blowup on stripped chunks.
-                val tempName = "_t$reg"
+                // Spill large/nested expressions into a SINGLE reusable temp table (`local _t = {}`)
+                // so register strings stay O(1) AND spilling consumes at most 1 of Lua's 200 local slots.
+                ensureTempTable()
+                val tempExpr = "$tempTableName[$reg]"
                 out.append(pad)
-                if (!declaredTemps[reg]) {
-                    out.append("local ")
-                    declaredTemps[reg] = true
-                }
-                out.append(tempName)
+                out.append(tempExpr)
                 out.append(" = ")
                 out.appendLine(expr)
-                regs[reg] = tempName
+                regs[reg] = tempExpr
             } else {
                 regs[reg] = expr
             }
