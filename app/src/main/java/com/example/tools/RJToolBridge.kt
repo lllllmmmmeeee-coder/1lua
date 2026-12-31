@@ -138,7 +138,7 @@ object RJToolBridge {
         val opts = PakUnpackOptions.fromJson(json)
         val files = collectInputs(inputDir, ".pak")
         val final = unpackPakFlow(files, File(outputDir), opts).lastOrNull()
-        final?.result ?: ""
+        (final?.result).orEmpty()
     }
 
     suspend fun android_repack_pak(
@@ -162,7 +162,7 @@ object RJToolBridge {
         val outDir = if (hasExplicitPakName) outPath.parentFile ?: File(".") else outPath
         val explicitFile = if (hasExplicitPakName) outPath else null
         val final = repackPakFlow(origPaks, File(editedDir), outDir, csvFile, mode, explicitFile).lastOrNull()
-        final?.result ?: ""
+        (final?.result).orEmpty()
     }
 
     suspend fun android_decompile_lua(
@@ -179,7 +179,7 @@ object RJToolBridge {
         }
         val files = collectInputs(inputDir, ".lua")
         val final = decompileLuaFlow(files, File(outputDir), tolerant).lastOrNull()
-        final?.result ?: ""
+        (final?.result).orEmpty()
     }
 
     suspend fun android_compile_lua(
@@ -198,7 +198,7 @@ object RJToolBridge {
         val opts = LuaCompileOptions.fromJson(json)
         val files = collectInputs(inputDir, ".lua")
         val final = compileLuaFlow(files, File(outputDir), opts).lastOrNull()
-        final?.result ?: ""
+        (final?.result).orEmpty()
     }
 
     private fun parseOptionsJson(raw: String): JSONObject? =
