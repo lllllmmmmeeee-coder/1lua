@@ -272,7 +272,14 @@ object LuaDecompiler {
                 "SETLIST" -> {
                     val tableExpr = readReg(a, pc)
                     val count = if (b == 0) (proto.maxStackSize - a - 1).coerceAtLeast(0) else b
-                    val baseIdx = if (c > 0) (c - 1) * 50 else 0
+                    val batch = if (c == 0 && minor >= 2 && pc + 1 <= lastPc) {
+                        pc++
+                        val next = proto.code[pc]
+                        if (minor == 4) (next ushr 7) and 0x1FFFFFF else (next ushr 6) and 0x3FFFFFF
+                    } else {
+                        c
+                    }
+                    val baseIdx = if (batch > 0) (batch - 1) * 50 else 0
                     for (i in 1..count) {
                         out.appendLine("$pad$tableExpr[${baseIdx + i}] = ${readReg(a + i, pc)}")
                     }

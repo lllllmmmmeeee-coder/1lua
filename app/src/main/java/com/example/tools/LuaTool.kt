@@ -17,7 +17,7 @@ import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOn
 import org.luaj.vm2.LoadState
 import org.luaj.vm2.compiler.DumpState
-import org.luaj.vm2.compiler.LuaC
+import org.luaj.vm2.compiler.SafeLuaC
 
 /**
  * Full open Lua toolchain combining:
@@ -277,11 +277,27 @@ object LuaTool {
         if (sourceBytes.isEmpty()) {
             throw IllegalArgumentException("Lua source file is empty: $chunkName")
         }
-        val proto = LuaC.instance.compile(ByteArrayInputStream(sourceBytes), chunkName)
-            ?: throw IllegalStateException("LuaJ compiler returned null prototype for $chunkName")
+        if (LuaBytecodeParser.isLuaJitBytecode(sourceBytes)) {
+            throw IllegalArgumentException("Input is LuaJIT bytecode, not Lua source text: $chunkName")
+        }
+        if (isLuaBytecode(sourceBytes)) {
+            throw IllegalArgumentException("Input is already compiled Lua bytecode, not source text: $chunkName")
+        }
+        val cleanBytes = stripUtf8Bom(sourceBytes)
+        if (cleanBytes.isEmpty()) {
+            throw IllegalArgumentException("Lua source file is empty after BOM: $chunkName")
+        }
+        val proto = SafeLuaC.compile(ByteArrayInputStream(cleanBytes), chunkName)
 
         val out = ByteArrayOutputStream()
-        DumpState.dump(proto, out, options.stripDebug)
+        // Emit standard little-endian Lua 5.2 bytecode for broad compatibility (LuaJ, luac 5.2, unluac).
+        DumpState.dump(
+            proto,
+            out,
+            options.stripDebug,
+            DumpState.NUMBER_FORMAT_FLOATS_OR_DOUBLES,
+            /* littleEndian = */ true,
+        )
         val bytecode = out.toByteArray()
 
         var verified = false
@@ -330,7 +346,17 @@ object LuaTool {
             throw IOException("Cannot read Lua file: ${src.absolutePath}")
         }
         val raw = src.readBytes()
+        if (LuaBytecodeParser.isLuaJitBytecode(raw)) {
+            throw UnsupportedOperationException(
+                "LuaJIT bytecode (\\x1bLJ) is not supported (supported: Lua 5.1, 5.2, 5.3, 5.4)"
+            )
+        }
         if (!isLuaBytecode(raw)) {
+            if (LuaBytecodeParser.isLikelyBinaryNonLua(raw)) {
+                throw IllegalArgumentException(
+                    "Unrecognized binary file (${raw.size} B): not valid Lua 5.1-5.4 bytecode or UTF-8 Lua source"
+                )
+            }
             StorageHelper.atomicWriteStream(dst, ByteArrayInputStream(raw)).getOrThrow()
             return SingleDecompileOutcome(
                 summary = "Plain text Lua source copied (${raw.size} B)",
@@ -540,6 +566,17 @@ object LuaTool {
             elapsedSeconds = elapsedSec,
             result = ToolJsonResult(ok = false, count = count, log = log, message = message),
         )
+
+    private fun stripUtf8Bom(bytes: ByteArray): ByteArray =
+        if (bytes.size >= 3 &&
+            bytes[0] == 0xEF.toByte() &&
+            bytes[1] == 0xBB.toByte() &&
+            bytes[2] == 0xBF.toByte()
+        ) {
+            bytes.copyOfRange(3, bytes.size)
+        } else {
+            bytes
+        }
 
     private fun elapsed(startedNs: Long): Double = (System.nanoTime() - startedNs) / 1_000_000_000.0
 }
