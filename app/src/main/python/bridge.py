@@ -1,9 +1,10 @@
-"""Bridge between Kotlin and rjcore_extracted.pyc."""
+"""Bridge between Kotlin and rjcore (embedded as Base64 in rjcore_embedded.py)."""
 import os
 import sys
 import json
 import traceback
 import importlib.util
+import tempfile
 from pathlib import Path
 
 _rjcore = None
@@ -12,10 +13,6 @@ def _load_rjcore():
     global _rjcore
     if _rjcore is not None:
         return _rjcore
-    here = Path(__file__).parent
-    pyc = here / "rjcore_extracted.pyc"
-    if not pyc.exists():
-        raise FileNotFoundError(f"rjcore_extracted.pyc missing at {pyc}")
 
     import builtins
     class _Stub:
@@ -32,22 +29,42 @@ def _load_rjcore():
         raise RuntimeError(f"Unknown jclass: {name}")
     builtins.jclass = _jclass
 
-    spec = importlib.util.spec_from_file_location("rjcore", str(pyc))
-    module = importlib.util.module_from_spec(spec)
-    sys.modules["rjcore"] = module
-    spec.loader.exec_module(module)
-    _rjcore = module
-    return module
+    # اقرأ البيانات من rjcore_embedded (Base64 داخل ملف .py)
+    try:
+        from rjcore_embedded import get_bytes
+    except Exception as e:
+        raise RuntimeError(f"rjcore_embedded module missing: {e}")
+    raw = get_bytes()
+
+    # اكتب البيانات إلى ملف .pyc مؤقت
+    tmp = tempfile.NamedTemporaryFile(suffix=".pyc", delete=False)
+    try:
+        tmp.write(raw)
+        tmp.close()
+        spec = importlib.util.spec_from_file_location("rjcore", tmp.name)
+        module = importlib.util.module_from_spec(spec)
+        sys.modules["rjcore"] = module
+        spec.loader.exec_module(module)
+        _rjcore = module
+        return module
+    except Exception:
+        try:
+            os.unlink(tmp.name)
+        except Exception:
+            pass
+        raise
 
 def _json_ok(data=None, **kw):
     d = {"ok": True}
-    if data is not None: d["data"] = data
+    if data is not None:
+        d["data"] = data
     d.update(kw)
     return json.dumps(d, ensure_ascii=False)
 
 def _json_err(msg, tb=None):
     d = {"ok": False, "message": str(msg)}
-    if tb: d["traceback"] = tb
+    if tb:
+        d["traceback"] = tb
     return json.dumps(d, ensure_ascii=False)
 
 def unpack_pak(input_path, output_dir, temp_dir):
