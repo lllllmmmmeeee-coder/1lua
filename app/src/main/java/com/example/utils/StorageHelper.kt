@@ -140,13 +140,26 @@ object StorageHelper {
         target: File,
         input: InputStream,
         bufferSize: Int = 128 * 1024,
+    ): Result<File> = atomicWriteWith(target) { out ->
+        input.copyTo(out, bufferSize = bufferSize)
+    }
+
+    /**
+     * Atomically replace [target] by streaming bytes directly into a sibling temp file via
+     * [writeBlock], syncing to disk, and renaming into place. Any failure or [OutOfMemoryError]
+     * deletes the temp file and leaves [target] untouched.
+     */
+    fun atomicWriteWith(
+        target: File,
+        writeBlock: (FileOutputStream) -> Unit,
     ): Result<File> = runCatching {
         val parent = target.parentFile ?: throw IOException("Target has no parent directory: ${target.absolutePath}")
         ensureDirectory(parent).getOrThrow()
         val temp = File(parent, ".${target.name}.${System.nanoTime()}.tmp")
         try {
             FileOutputStream(temp, false).use { out ->
-                input.copyTo(out, bufferSize = bufferSize)
+                writeBlock(out)
+                out.flush()
                 out.fd.sync()
             }
             if (target.exists() && !safeDelete(target)) {

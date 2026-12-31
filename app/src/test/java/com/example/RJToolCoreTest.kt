@@ -350,4 +350,260 @@ class RJToolCoreTest {
         )
         assertTrue("Expected emulator indicators to be detected", emuHits.isNotEmpty())
     }
+
+    @Test
+    fun luaDecompilerPreventsExponentialRegisterBlowup() {
+        // Construct a stripped Lua 5.2 chunk with 40 self-referencing ADD and CONCAT instructions
+        // on registers 0 and 1. Previously, inline expression trees doubled every instruction
+        // (2^40 chars), causing the 230,686,728-byte (220 MiB) OutOfMemoryError.
+        fun encodeABC(op: Int, a: Int, b: Int, c: Int): Int =
+            (op and 0x3F) or ((a and 0xFF) shl 6) or ((c and 0x1FF) shl 14) or ((b and 0x1FF) shl 23)
+
+        fun encodeABx(op: Int, a: Int, bx: Int): Int =
+            (op and 0x3F) or ((a and 0xFF) shl 6) or ((bx and 0x3FFFF) shl 14)
+
+        val opMove = 0
+        val opLoadK = 1
+        val opAdd = 13
+        val opConcat = 22
+        val opReturn = 31
+
+        val codeList = ArrayList<Int>()
+        codeList.add(encodeABx(opLoadK, 0, 0)) // R0 = "seed"
+        codeList.add(encodeABC(opMove, 1, 0, 0)) // R1 = R0
+        codeList.add(encodeABx(opLoadK, 2, 1)) // R2 = 2
+        repeat(40) {
+            codeList.add(encodeABC(opConcat, 0, 0, 1)) // R0 = R0 .. R1
+            codeList.add(encodeABC(opMove, 1, 0, 0))   // R1 = R0
+            codeList.add(encodeABC(opAdd, 2, 2, 2))    // R2 = R2 + R2
+        }
+        codeList.add(encodeABC(opReturn, 0, 4, 0)) // return R0, R1, R2
+
+        val proto = LuaBytecodeParser.LuaPrototype(
+            source = "",
+            lineDefined = 0,
+            lastLineDefined = 0,
+            numParams = 0,
+            isVararg = 0,
+            maxStackSize = 4,
+            code = codeList.toIntArray(),
+            constants = listOf(
+                LuaBytecodeParser.LuaConst.Str("seed"),
+                LuaBytecodeParser.LuaConst.FloatNum(2.0),
+            ),
+            upvalues = emptyList(),
+            protos = emptyList(),
+            lineInfo = IntArray(0),
+            locals = emptyList(), // stripped: no debug local names
+            upvalueNames = emptyList(),
+        )
+        val header = LuaBytecodeParser.LuaHeader(
+            major = 5, minor = 2, format = 0, littleEndian = true,
+            intSize = 4, sizeTSize = 4, instrSize = 4, integerSize = 4, numberSize = 8, headerLength = 18,
+        )
+        val chunk = LuaBytecodeParser.LuaChunk(header, proto)
+
+        val root = createTempDirectory("rjtool_lua_blowup").toFile()
+        try {
+            val outFile = File(root, "blowup.lua")
+            val charsWritten = outFile.bufferedWriter(Charsets.UTF_8).use { writer ->
+                LuaDecompiler.decompile(chunk, "blowup.lua", writer)
+            }
+            assertTrue("Output should stay small and bounded, got $charsWritten chars", charsWritten in 100..65_536)
+            val text = normalizeText(outFile.readText(Charsets.UTF_8))
+            assertTrue("Expected spilled temp '_t0' in output:\n$text", text.contains("_t0"))
+            assertTrue("Expected spilled temp '_t2' in output:\n$text", text.contains("_t2"))
+            assertTrue("Expected 'seed' literal in output", text.contains("seed"))
+            assertTrue("Expected 'return' statement in output", text.contains("return"))
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun luaDecompilerHandlesSmallMediumAndLargeScriptsViaStreaming() = runBlocking {
+        val root = createTempDirectory("rjtool_lua_sizes").toFile()
+        try {
+            val smallSrc = "return 12345"
+            val mediumSrc = buildString {
+                appendLine("local function compute(n)")
+                appendLine("  local acc = 0")
+                appendLine("  for i = 1, n do")
+                appendLine("    acc = acc + i * 2")
+                appendLine("  end")
+                appendLine("  return acc")
+                appendLine("end")
+                appendLine("local data = { tag = 'medium_ok', value = compute(10) }")
+                appendLine("return data")
+            }
+            val largeSrc = buildString {
+                appendLine("local total = 0")
+                appendLine("local marker = 'large_stream_marker'")
+                for (i in 1..600) {
+                    appendLine("total = total + $i")
+                }
+                appendLine("return marker, total")
+            }
+
+            val srcDir = File(root, "src").apply { mkdirs() }
+            val compiledDir = File(root, "compiled").apply { mkdirs() }
+            val outDir = File(root, "out").apply { mkdirs() }
+
+            val cases = listOf(
+                "small.lua" to smallSrc,
+                "medium.lua" to mediumSrc,
+                "large.lua" to largeSrc,
+            )
+            val srcFiles = cases.map { (name, body) ->
+                File(srcDir, name).apply { writeText(body, Charsets.UTF_8) }
+            }
+
+            val compRes = LuaTool.compileLuaFiles(
+                files = srcFiles,
+                outputDir = compiledDir,
+                options = LuaCompileOptions(stripDebug = true, verifyBytecode = true, emitDisassembly = true),
+            ).last().result
+            assertTrue("Compile failed: ${compRes?.log}", compRes?.ok == true)
+            assertEquals(3, compRes?.count)
+
+            val compiledFiles = cases.map { File(compiledDir, it.first) }
+            val decRes = LuaTool.decompileLuaFiles(compiledFiles, outDir, tolerant = true).last().result
+            assertTrue("Decompile failed: ${decRes?.log}", decRes?.ok == true)
+            assertEquals(3, decRes?.count)
+
+            assertTrue(File(outDir, "small.lua").readText(Charsets.UTF_8).contains("12345"))
+            assertTrue(File(outDir, "medium.lua").readText(Charsets.UTF_8).contains("medium_ok"))
+            val largeOut = File(outDir, "large.lua").readText(Charsets.UTF_8)
+            assertTrue("Expected large marker in output", largeOut.contains("large_stream_marker"))
+            assertTrue("Expected 'return' in large output", largeOut.contains("return"))
+            val leftoverTmp = outDir.listFiles { f -> f.name.endsWith(".tmp") }.orEmpty()
+            assertTrue("No temp files should remain: ${leftoverTmp.toList()}", leftoverTmp.isEmpty())
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun luaStreamingParserEnforcesMemoryBudgetAndRejectsOversizedCleanly() {
+        val root = createTempDirectory("rjtool_lua_budget").toFile()
+        try {
+            val luacBytes = LuaTool.compileSingleBytes(
+                "local s = '".plus("A".repeat(2048)).plus("'\nreturn s").toByteArray(Charsets.UTF_8),
+                LuaCompileOptions(stripDebug = false, verifyBytecode = true, emitDisassembly = false),
+            )
+            val luacFile = File(root, "big_str.lua").apply { writeBytes(luacBytes) }
+
+            // Tight AllocationBudget must fail before allocating large string/arrays.
+            var budgetErr: Throwable? = null
+            try {
+                LuaBytecodeParser.parseStream(
+                    streamProvider = { ByteArrayInputStream(luacBytes) },
+                    totalSize = luacBytes.size.toLong(),
+                    tolerant = false,
+                    maxBudgetBytes = 512L,
+                )
+            } catch (e: IllegalArgumentException) {
+                budgetErr = e
+            }
+            assertNotNull("Expected budget rejection error", budgetErr)
+            assertTrue("Expected 'memory budget' in: ${budgetErr?.message}", budgetErr?.message?.contains("memory budget", ignoreCase = true) == true)
+
+            // Oversized bytecode rejected cleanly with NO fake/partial output file written.
+            val oversizedOut = File(root, "oversized_out.lua")
+            var sizeErr: Throwable? = null
+            try {
+                LuaTool.decompileSingleFile(
+                    src = luacFile,
+                    dst = oversizedOut,
+                    tolerant = true,
+                    maxUnluacBytes = 10L,
+                    maxFallbackBytes = 10L,
+                )
+            } catch (e: IllegalArgumentException) {
+                sizeErr = e
+            }
+            assertNotNull("Expected oversized file rejection", sizeErr)
+            assertTrue("Expected 'too large' in: ${sizeErr?.message}", sizeErr?.message?.contains("too large", ignoreCase = true) == true)
+            assertFalse("Oversized rejection must not write output file", oversizedOut.exists())
+
+            // Plain text Lua file still stream-copies cleanly even with tiny bytecode limits.
+            val textSrc = File(root, "plain.lua").apply { writeText("return 'stream_text_ok'", Charsets.UTF_8) }
+            val textOut = File(root, "plain_out.lua")
+            val textOutcome = LuaTool.decompileSingleFile(
+                src = textSrc,
+                dst = textOut,
+                tolerant = true,
+                maxUnluacBytes = 10L,
+                maxFallbackBytes = 10L,
+            )
+            assertEquals(LuaTool.ENGINE_TEXT, textOutcome.engine)
+            assertEquals("return 'stream_text_ok'", normalizeText(textOut.readText(Charsets.UTF_8)))
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun luaBatchIsolatesCorruptAndLuaJitFilesWithoutStoppingValidFiles() = runBlocking {
+        val root = createTempDirectory("rjtool_lua_batch").toFile()
+        try {
+            val luajit = File(root, "jit.lua").apply {
+                writeBytes(byteArrayOf(0x1B, 'L'.code.toByte(), 'J'.code.toByte(), 0x02, 0x00, 0x00))
+            }
+            val binaryGarbage = File(root, "garbage.lua").apply {
+                writeBytes(byteArrayOf(0x00, 0x01, 0x02, 0x03, 0xFF.toByte(), 0x00, 0x42))
+            }
+            val valid = File(root, "good.lua").apply {
+                writeBytes(LuaTool.compileSingleBytes("return 'batch_survived'".toByteArray(Charsets.UTF_8)))
+            }
+            val outDir = File(root, "out")
+
+            val res = LuaTool.decompileLuaFiles(
+                files = listOf(luajit, binaryGarbage, valid),
+                outputDir = outDir,
+                tolerant = true,
+            ).last().result
+
+            assertNotNull(res)
+            assertTrue("Batch should succeed partially: $res", res!!.ok)
+            assertEquals("Only valid file should succeed", 1, res.count)
+            assertTrue("Expected '(2 failed)' in: ${res.message}", res.message.contains("2 failed"))
+            assertFalse("LuaJIT file must not produce fake output", File(outDir, "jit.lua").exists())
+            assertFalse("Binary garbage must not produce fake output", File(outDir, "garbage.lua").exists())
+            assertTrue("Valid file output must contain literal", File(outDir, "good.lua").readText(Charsets.UTF_8).contains("batch_survived"))
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun luaCompileStripsUtf8BomAndRejectsAlreadyCompiledBytecode() = runBlocking {
+        val root = createTempDirectory("rjtool_lua_bom").toFile()
+        try {
+            val bomBytes = byteArrayOf(0xEF.toByte(), 0xBB.toByte(), 0xBF.toByte()) +
+                "return 77".toByteArray(Charsets.UTF_8)
+            val bomSrc = File(root, "bom.lua").apply { writeBytes(bomBytes) }
+            val outDir = File(root, "out")
+
+            val res = LuaTool.compileLuaFiles(
+                files = listOf(bomSrc),
+                outputDir = outDir,
+                options = LuaCompileOptions(stripDebug = false, verifyBytecode = true, emitDisassembly = true),
+            ).last().result
+            assertTrue("BOM compile failed: ${res?.log}", res?.ok == true)
+            val compiled = File(outDir, "bom.lua").readBytes()
+            assertTrue(LuaTool.isLuaBytecode(compiled))
+            assertTrue("Expected .lasm disassembly", File(outDir, "bom.lasm").exists())
+
+            // Re-compiling already-compiled bytecode must fail cleanly.
+            val badRes = LuaTool.compileLuaFiles(
+                files = listOf(File(outDir, "bom.lua")),
+                outputDir = File(root, "out2"),
+                options = LuaCompileOptions(),
+            ).last().result
+            assertFalse("Bytecode input must be rejected by compiler", badRes?.ok == true)
+        } finally {
+            root.deleteRecursively()
+        }
+    }
 }

@@ -1,12 +1,18 @@
 package com.example.tools
 
+import java.io.BufferedInputStream
+import java.io.File
+import java.io.FileInputStream
+import java.io.InputStream
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 
 /**
- * Complete pure Kotlin binary chunk parser for Lua 5.1, 5.2, 5.3, and 5.4 bytecode.
- * Handles endianness, integer/size_t/instruction/number widths, Lua 5.3/5.4 LUAC_DATA checks,
- * Lua 5.4 variable-length unsigned integers, and full recursive prototype parsing.
+ * Pure Kotlin binary chunk parser for Lua 5.1, 5.2, 5.3, and 5.4 bytecode.
+ *
+ * Supports both in-memory [parse] and streaming [parseStream] (no full-file ByteArray copy)
+ * with a cumulative [AllocationBudget] checked before every array, list, map, and string
+ * allocation so malformed or oversized chunks fail fast instead of throwing OutOfMemoryError.
  */
 object LuaBytecodeParser {
     val LUA_SIGNATURE = byteArrayOf(0x1B, 'L'.code.toByte(), 'u'.code.toByte(), 'a'.code.toByte())
@@ -17,6 +23,14 @@ object LuaBytecodeParser {
     private const val MAX_COUNT = 2_000_000
     private const val MAX_STRING_BYTES = 16 * 1024 * 1024
     private const val MAX_NESTING_DEPTH = 64
+    private const val STREAM_BUFFER_BYTES = 64 * 1024
+    private const val SNIFF_BYTES = 4096
+
+    /** Conservative heap allocation budget for a single parsed Lua chunk. */
+    fun defaultBudgetBytes(): Long {
+        val maxMem = Runtime.getRuntime().maxMemory().coerceAtLeast(32L * 1024L * 1024L)
+        return (maxMem * 0.25).toLong().coerceIn(8L * 1024L * 1024L, 48L * 1024L * 1024L)
+    }
 
     sealed class LuaConst {
         data object Nil : LuaConst()
@@ -78,6 +92,14 @@ object LuaBytecodeParser {
         val root: LuaPrototype,
     )
 
+    data class FileHeaderSniff(
+        val head: ByteArray,
+        val isLuaBytecode: Boolean,
+        val isLuaJit: Boolean,
+        val isBinaryNonLua: Boolean,
+        val versionLabel: String,
+    )
+
     fun hasSignature(data: ByteArray): Boolean =
         data.size >= 4 &&
             data[0] == LUA_SIGNATURE[0] &&
@@ -90,6 +112,34 @@ object LuaBytecodeParser {
             data[0] == LUAJIT_SIGNATURE[0] &&
             data[1] == LUAJIT_SIGNATURE[1] &&
             data[2] == LUAJIT_SIGNATURE[2]
+
+    /**
+     * Reads at most the first [SNIFF_BYTES] bytes of [file] to classify it as Lua bytecode,
+     * LuaJIT bytecode, unrecognized binary garbage, or plain UTF-8 Lua source text without
+     * loading the full file into memory.
+     */
+    fun sniffFileHeader(file: File): FileHeaderSniff {
+        val buf = ByteArray(SNIFF_BYTES)
+        var readTotal = 0
+        FileInputStream(file).use { fis ->
+            while (readTotal < buf.size) {
+                val n = fis.read(buf, readTotal, buf.size - readTotal)
+                if (n <= 0) break
+                readTotal += n
+            }
+        }
+        val sample = if (readTotal == buf.size) buf else buf.copyOf(readTotal)
+        val isLuac = hasSignature(sample)
+        val isLj = isLuaJitBytecode(sample)
+        val isBin = !isLuac && !isLj && isLikelyBinaryNonLua(sample)
+        val ver = if (isLuac && sample.size >= 5) {
+            val vb = sample[4].toInt() and 0xFF
+            "${vb ushr 4}.${vb and 0x0F}"
+        } else {
+            "unknown"
+        }
+        return FileHeaderSniff(sample, isLuac, isLj, isBin, ver)
+    }
 
     /**
      * Distinguishes plain UTF-8 Lua source text from unrecognized binary blobs (e.g. encrypted
@@ -105,7 +155,7 @@ object LuaBytecodeParser {
             val b1 = data[1].toInt() and 0xFF
             if ((b0 == 0xFF && b1 == 0xFE) || (b0 == 0xFE && b1 == 0xFF)) return false
         }
-        val sampleLen = data.size.coerceAtMost(4096)
+        val sampleLen = data.size.coerceAtMost(SNIFF_BYTES)
         var controlCount = 0
         for (i in 0 until sampleLen) {
             val b = data[i].toInt() and 0xFF
@@ -115,7 +165,12 @@ object LuaBytecodeParser {
         return data[0] == 0x1B.toByte() || (controlCount * 10 > sampleLen)
     }
 
-    fun parse(raw: ByteArray, tolerant: Boolean = false): LuaChunk {
+    /** Parse a Lua binary chunk directly from a byte array with memory budget protection. */
+    fun parse(
+        raw: ByteArray,
+        tolerant: Boolean = false,
+        maxBudgetBytes: Long = defaultBudgetBytes(),
+    ): LuaChunk {
         if (isLuaJitBytecode(raw)) {
             throw UnsupportedOperationException("LuaJIT bytecode (\\x1bLJ) is not supported (supported: Lua 5.1, 5.2, 5.3, 5.4)")
         }
@@ -125,19 +180,80 @@ object LuaBytecodeParser {
         if (raw.size < 12) {
             throw IllegalArgumentException("Lua binary chunk is truncated (${raw.size} bytes)")
         }
-        val ver = raw[4].toInt() and 0xFF
+        val budget = AllocationBudget(maxBudgetBytes)
+        val source = ByteArraySource(raw)
+        return parseFromSource(
+            source = source,
+            reopenAt = { offset -> ByteArraySource(raw, offset.toInt()) },
+            tolerant = tolerant,
+            budget = budget,
+        )
+    }
+
+    /**
+     * Stream-parse a Lua binary chunk from [streamProvider] without copying the entire file into
+     * a single heap `ByteArray`. On tolerant Lua 5.3 compact-debug retry, [streamProvider] is
+     * invoked again to reopen from byte 0 rather than buffering the entire file in RAM.
+     */
+    fun parseStream(
+        streamProvider: () -> InputStream,
+        totalSize: Long,
+        tolerant: Boolean = false,
+        maxBudgetBytes: Long = defaultBudgetBytes(),
+    ): LuaChunk {
+        if (totalSize < 12L) {
+            throw IllegalArgumentException("Lua binary chunk is truncated ($totalSize bytes)")
+        }
+        val budget = AllocationBudget(maxBudgetBytes)
+        streamProvider().use { rawIn ->
+            val bufIn = rawIn as? BufferedInputStream ?: BufferedInputStream(rawIn, STREAM_BUFFER_BYTES)
+            val source = StreamSource(bufIn, totalSize)
+            return parseFromSource(
+                source = source,
+                reopenAt = { offset ->
+                    val reopened = streamProvider()
+                    val bIn = reopened as? BufferedInputStream ?: BufferedInputStream(reopened, STREAM_BUFFER_BYTES)
+                    try {
+                        skipFully(bIn, offset)
+                    } catch (t: Throwable) {
+                        runCatching { bIn.close() }
+                        throw t
+                    }
+                    StreamSource(bIn, totalSize, startPos = offset)
+                },
+                tolerant = tolerant,
+                budget = budget,
+            )
+        }
+    }
+
+    private fun parseFromSource(
+        source: ByteSource,
+        reopenAt: (Long) -> ByteSource,
+        tolerant: Boolean,
+        budget: AllocationBudget,
+    ): LuaChunk {
+        val sig = ByteArray(4)
+        source.readInto(sig, 0, 4)
+        if (sig[0] == LUAJIT_SIGNATURE[0] && sig[1] == LUAJIT_SIGNATURE[1] && sig[2] == LUAJIT_SIGNATURE[2]) {
+            throw UnsupportedOperationException("LuaJIT bytecode (\\x1bLJ) is not supported (supported: Lua 5.1, 5.2, 5.3, 5.4)")
+        }
+        if (!hasSignature(sig)) {
+            throw IllegalArgumentException("Not a valid Lua binary chunk (missing \\x1bLua signature)")
+        }
+
+        val ver = source.readU8()
         val major = (ver shr 4) and 0x0F
         val minor = ver and 0x0F
         if (major != 5 || minor !in 1..4) {
             throw UnsupportedOperationException("Unsupported Lua bytecode version $major.$minor (supported: 5.1, 5.2, 5.3, 5.4)")
         }
-        val fmt = raw[5].toInt() and 0xFF
+        val fmt = source.readU8()
         if (fmt != 0 && !tolerant) {
             throw UnsupportedOperationException("Non-standard Lua bytecode format: $fmt")
         }
 
-        val reader = ChunkReader(raw)
-        reader.pos = 6
+        val reader = ChunkReader(source, budget)
         val header = parseHeader(reader, major, minor, fmt, tolerant)
         reader.littleEndian = header.littleEndian
         reader.intSize = header.intSize
@@ -148,19 +264,25 @@ object LuaBytecodeParser {
         reader.headerVersion = header.versionString
 
         val expectedUpvalues = if (minor >= 3) reader.readU8() else -1
-        val bodyStart = reader.pos
+        val bodyStart = source.pos
         val root = if (minor == 3 && tolerant) {
             try {
                 parseProto(reader, minor, depth = 0, tolerant = false, compact53 = false)
             } catch (stdErr: Exception) {
-                // Retry non-standard Lua 5.3 compact debug lines (1-byte deltas + abslineinfo) only if strict parse fails.
+                // Retry non-standard Lua 5.3 compact debug lines without buffering the whole file.
                 try {
-                    reader.pos = bodyStart
-                    parseProto(reader, minor, depth = 0, tolerant = true, compact53 = true)
+                    budget.reset()
+                    reopenAt(bodyStart).use { retrySource ->
+                        val retryReader = reader.copyFor(retrySource, budget)
+                        parseProto(retryReader, minor, depth = 0, tolerant = true, compact53 = true)
+                    }
                 } catch (_: Exception) {
-                    reader.pos = bodyStart
                     try {
-                        parseProto(reader, minor, depth = 0, tolerant = true, compact53 = false)
+                        budget.reset()
+                        reopenAt(bodyStart).use { retrySource ->
+                            val retryReader = reader.copyFor(retrySource, budget)
+                            parseProto(retryReader, minor, depth = 0, tolerant = true, compact53 = false)
+                        }
                     } catch (_: Exception) {
                         throw stdErr
                     }
@@ -208,7 +330,7 @@ object LuaBytecodeParser {
                         throw IllegalArgumentException("Corrupt Lua 5.2 LUAC_TAIL header marker")
                     }
                 }
-                LuaHeader(major, minor, fmt, le, intSize, sizeTSize, instrSize, intSize, numSize, r.pos)
+                LuaHeader(major, minor, fmt, le, intSize, sizeTSize, instrSize, intSize, numSize, r.pos.toInt())
             }
             3 -> {
                 val data = r.readBytes(6)
@@ -224,7 +346,7 @@ object LuaBytecodeParser {
                 val luacNumBytes = r.readBytes(luaNumSize)
                 val le = detectEndiannessFromLuacInt(luacIntBytes, "5.3", tolerant)
                 validateLuacNum(luacNumBytes, le, "5.3", tolerant)
-                LuaHeader(major, minor, fmt, le, intSize, sizeTSize, instrSize, luaIntSize, luaNumSize, r.pos)
+                LuaHeader(major, minor, fmt, le, intSize, sizeTSize, instrSize, luaIntSize, luaNumSize, r.pos.toInt())
             }
             4 -> {
                 val data = r.readBytes(6)
@@ -238,7 +360,7 @@ object LuaBytecodeParser {
                 val luacNumBytes = r.readBytes(luaNumSize)
                 val le = detectEndiannessFromLuacInt(luacIntBytes, "5.4", tolerant)
                 validateLuacNum(luacNumBytes, le, "5.4", tolerant)
-                LuaHeader(major, minor, fmt, le, 4, 8, instrSize, luaIntSize, luaNumSize, r.pos)
+                LuaHeader(major, minor, fmt, le, 4, 8, instrSize, luaIntSize, luaNumSize, r.pos.toInt())
             }
             else -> throw UnsupportedOperationException("Unsupported Lua minor version $minor")
         }
@@ -254,6 +376,7 @@ object LuaBytecodeParser {
         if (depth > MAX_NESTING_DEPTH) {
             throw IllegalArgumentException("Lua prototype nesting exceeds limit ($MAX_NESTING_DEPTH)")
         }
+        r.reserve("prototype", 128L)
         return when (minor) {
             1 -> parseProto51(r, depth, tolerant)
             2 -> parseProto52(r, depth, tolerant)
@@ -273,13 +396,17 @@ object LuaBytecodeParser {
         val maxStack = r.readU8()
         val code = r.readCodeArray(r.readCount("code", r.instrSize))
         val constCount = r.readCount("constants", 1)
+        r.reserve("constants", constCount * 16L)
         val constants = List(constCount) { readConstant5152(r) }
         val protoCount = r.readCount("protos", 1)
+        r.reserve("protos", protoCount * 16L)
         val protos = List(protoCount) { parseProto51(r, depth + 1, tolerant) }
         val lineInfo = r.readIntArray(r.readCount("lineInfo", r.intSize))
         val locCount = r.readCount("locals", r.sizeTSize + r.intSize * 2)
+        r.reserve("locals", locCount * 32L)
         val locals = List(locCount) { LuaLocalDesc(r.readString51(), r.readInt(), r.readInt()) }
         val upNameCount = r.readCount("upvalueNames", r.sizeTSize)
+        r.reserve("upvalueNames", upNameCount * 16L)
         val upNames = List(upNameCount) { r.readString51() }
         val upvalues = List(numUpvalues) { i -> LuaUpvalueDesc(true, i) }
         return LuaPrototype(source, lineDefined, lastLineDefined, numParams, isVararg, maxStack, code, constants, upvalues, protos, lineInfo, locals, upNames)
@@ -293,16 +420,21 @@ object LuaBytecodeParser {
         val maxStack = r.readU8()
         val code = r.readCodeArray(r.readCount("code", r.instrSize))
         val constCount = r.readCount("constants", 1)
+        r.reserve("constants", constCount * 16L)
         val constants = List(constCount) { readConstant5152(r) }
         val protoCount = r.readCount("protos", 1)
+        r.reserve("protos", protoCount * 16L)
         val protos = List(protoCount) { parseProto52(r, depth + 1, tolerant) }
         val upCount = r.readCount("upvalues", 2)
+        r.reserve("upvalues", upCount * 24L)
         val upvalues = List(upCount) { LuaUpvalueDesc(r.readU8() != 0, r.readU8()) }
         val source = r.readString51()
         val lineInfo = r.readIntArray(r.readCount("lineInfo", r.intSize))
         val locCount = r.readCount("locals", r.sizeTSize + r.intSize * 2)
+        r.reserve("locals", locCount * 32L)
         val locals = List(locCount) { LuaLocalDesc(r.readString51(), r.readInt(), r.readInt()) }
         val upNameCount = r.readCount("upvalueNames", r.sizeTSize)
+        r.reserve("upvalueNames", upNameCount * 16L)
         val upNames = List(upNameCount) { r.readString51() }
         return LuaPrototype(source, lineDefined, lastLineDefined, numParams, isVararg, maxStack, code, constants, upvalues, protos, lineInfo, locals, upNames)
     }
@@ -321,6 +453,7 @@ object LuaBytecodeParser {
         val maxStack = r.readU8()
         val code = r.readCodeArray(r.readCount("code", r.instrSize))
         val constCount = r.readCount("constants", 1)
+        r.reserve("constants", constCount * 16L)
         val constants = List(constCount) {
             when (val tag = r.readU8()) {
                 0x00 -> LuaConst.Nil
@@ -332,13 +465,18 @@ object LuaBytecodeParser {
             }
         }
         val upCount = r.readCount("upvalues", 2)
+        r.reserve("upvalues", upCount * 24L)
         val upvalues = List(upCount) { LuaUpvalueDesc(r.readU8() != 0, r.readU8()) }
         val protoCount = r.readCount("protos", 1)
+        r.reserve("protos", protoCount * 16L)
         val protos = List(protoCount) { parseProto53(r, depth + 1, tolerant, compact53) }
         val lineInfo = if (compact53) {
             val deltaCount = r.readCount("lineInfo", 1)
-            val deltas = IntArray(deltaCount) { r.readU8().toByte().toInt() }
+            r.reserve("lineInfo", deltaCount * 8L)
+            val deltas = ByteArray(deltaCount)
+            r.readInto(deltas, deltaCount)
             val absCount = r.readCount("absLineInfo", r.intSize * 2)
+            r.reserve("absLineInfo", absCount * 64L)
             val absMap = HashMap<Int, Int>(absCount)
             repeat(absCount) {
                 val pc = r.readInt()
@@ -348,7 +486,7 @@ object LuaBytecodeParser {
             val resolved = IntArray(deltaCount)
             var curLine = lineDefined
             for (i in 0 until deltaCount) {
-                curLine = absMap[i] ?: (curLine + deltas[i])
+                curLine = absMap[i] ?: (curLine + deltas[i].toInt())
                 resolved[i] = curLine
             }
             resolved
@@ -356,8 +494,10 @@ object LuaBytecodeParser {
             r.readIntArray(r.readCount("lineInfo", r.intSize))
         }
         val locCount = r.readCount("locals", 1 + r.intSize * 2)
+        r.reserve("locals", locCount * 32L)
         val locals = List(locCount) { LuaLocalDesc(r.readString53(), r.readInt(), r.readInt()) }
         val upNameCount = r.readCount("upvalueNames", 1)
+        r.reserve("upvalueNames", upNameCount * 16L)
         val upNames = List(upNameCount) { r.readString53() }
         return LuaPrototype(source, lineDefined, lastLineDefined, numParams, isVararg, maxStack, code, constants, upvalues, protos, lineInfo, locals, upNames)
     }
@@ -369,8 +509,9 @@ object LuaBytecodeParser {
         val numParams = r.readU8()
         val isVararg = r.readU8()
         val maxStack = r.readU8()
-        val code = r.readCodeArray(r.readVarInt("code"))
-        val constCount = r.readVarInt("constants")
+        val code = r.readCodeArray(r.readVarCount("code", r.instrSize))
+        val constCount = r.readVarCount("constants", 1)
+        r.reserve("constants", constCount * 16L)
         val constants = List(constCount) {
             when (val tag = r.readU8()) {
                 0x00 -> LuaConst.Nil
@@ -382,13 +523,18 @@ object LuaBytecodeParser {
                 else -> if (tolerant) LuaConst.Nil else throw IllegalArgumentException("Unknown Lua 5.4 constant tag: $tag")
             }
         }
-        val upCount = r.readVarInt("upvalues")
+        val upCount = r.readVarCount("upvalues", 3)
+        r.reserve("upvalues", upCount * 24L)
         val upvalues = List(upCount) { LuaUpvalueDesc(r.readU8() != 0, r.readU8(), r.readU8()) }
-        val protoCount = r.readVarInt("protos")
+        val protoCount = r.readVarCount("protos", 1)
+        r.reserve("protos", protoCount * 16L)
         val protos = List(protoCount) { parseProto54(r, depth + 1, tolerant) }
-        val lineInfoCount = r.readVarInt("lineInfo")
-        val lineDeltas = IntArray(lineInfoCount) { r.readU8().toByte().toInt() }
-        val absCount = r.readVarInt("absLineInfo")
+        val lineInfoCount = r.readVarCount("lineInfo", 1)
+        r.reserve("lineInfo", lineInfoCount * 8L)
+        val lineDeltas = ByteArray(lineInfoCount)
+        r.readInto(lineDeltas, lineInfoCount)
+        val absCount = r.readVarCount("absLineInfo", 2)
+        r.reserve("absLineInfo", absCount * 64L)
         val absMap = HashMap<Int, Int>(absCount)
         repeat(absCount) {
             val pc = r.readVarInt("absLinePc")
@@ -398,14 +544,16 @@ object LuaBytecodeParser {
         val resolvedLines = IntArray(lineInfoCount)
         var curLine = lineDefined
         for (i in 0 until lineInfoCount) {
-            curLine = absMap[i] ?: (curLine + lineDeltas[i])
+            curLine = absMap[i] ?: (curLine + lineDeltas[i].toInt())
             resolvedLines[i] = curLine
         }
-        val locCount = r.readVarInt("locals")
+        val locCount = r.readVarCount("locals", 3)
+        r.reserve("locals", locCount * 32L)
         val locals = List(locCount) {
             LuaLocalDesc(r.readString54(), r.readVarInt("startPc"), r.readVarInt("endPc"))
         }
-        val upNameCount = r.readVarInt("upvalueNames")
+        val upNameCount = r.readVarCount("upvalueNames", 1)
+        r.reserve("upvalueNames", upNameCount * 16L)
         val upNames = List(upNameCount) { r.readString54() }
         return LuaPrototype(source, lineDefined, lastLineDefined, numParams, isVararg, maxStack, code, constants, upvalues, protos, resolvedLines, locals, upNames)
     }
@@ -502,7 +650,7 @@ object LuaBytecodeParser {
         }
     }
 
-    fun escapeLuaString(value: String): String = buildString {
+    fun escapeLuaString(value: String): String = buildString(value.length + 2) {
         append('"')
         for (ch in value) {
             when (ch) {
@@ -518,8 +666,112 @@ object LuaBytecodeParser {
         append('"')
     }
 
-    private class ChunkReader(private val data: ByteArray) {
-        var pos: Int = 0
+    private class AllocationBudget(val maxBytes: Long) {
+        var used: Long = 0L
+            private set
+
+        fun reserve(bytes: Long, label: String) {
+            if (bytes < 0L || bytes > maxBytes - used) {
+                throw IllegalArgumentException(
+                    "Lua bytecode $label allocation exceeds safe memory budget " +
+                        "(requested=${bytes}B, used=${used}B, limit=${maxBytes}B)"
+                )
+            }
+            used += bytes
+        }
+
+        fun reset() {
+            used = 0L
+        }
+    }
+
+    private interface ByteSource : AutoCloseable {
+        val pos: Long
+        val totalSize: Long
+        val remaining: Long get() = (totalSize - pos).coerceAtLeast(0L)
+        fun readU8(): Int
+        fun readInto(dest: ByteArray, offset: Int, length: Int)
+        override fun close() {}
+    }
+
+    private class ByteArraySource(
+        private val data: ByteArray,
+        startPos: Int = 0,
+    ) : ByteSource {
+        private var cursor = startPos
+        override val pos: Long get() = cursor.toLong()
+        override val totalSize: Long get() = data.size.toLong()
+
+        override fun readU8(): Int {
+            if (cursor >= data.size) throw IllegalArgumentException("EOF at offset $cursor (size=${data.size})")
+            return data[cursor++].toInt() and 0xFF
+        }
+
+        override fun readInto(dest: ByteArray, offset: Int, length: Int) {
+            if (length < 0 || length > data.size - cursor) {
+                throw IllegalArgumentException("EOF at offset $cursor (need $length bytes, remaining=${data.size - cursor}, size=${data.size})")
+            }
+            System.arraycopy(data, cursor, dest, offset, length)
+            cursor += length
+        }
+    }
+
+    private class StreamSource(
+        private val input: BufferedInputStream,
+        override val totalSize: Long,
+        startPos: Long = 0L,
+    ) : ByteSource {
+        private var cursor = startPos
+        override val pos: Long get() = cursor
+
+        override fun readU8(): Int {
+            val b = input.read()
+            if (b < 0) throw IllegalArgumentException("EOF at offset $cursor (size=$totalSize)")
+            cursor++
+            return b
+        }
+
+        override fun readInto(dest: ByteArray, offset: Int, length: Int) {
+            if (length < 0 || length.toLong() > totalSize - cursor) {
+                throw IllegalArgumentException("EOF at offset $cursor (need $length bytes, remaining=${totalSize - cursor}, size=$totalSize)")
+            }
+            var filled = 0
+            while (filled < length) {
+                val n = input.read(dest, offset + filled, length - filled)
+                if (n <= 0) {
+                    throw IllegalArgumentException("EOF at offset ${cursor + filled} (need $length bytes, size=$totalSize)")
+                }
+                filled += n
+            }
+            cursor += length
+        }
+
+        override fun close() {
+            runCatching { input.close() }
+        }
+    }
+
+    private fun skipFully(input: InputStream, bytesToSkip: Long) {
+        var rem = bytesToSkip
+        val sink = ByteArray(4096)
+        while (rem > 0L) {
+            val skipped = input.skip(rem)
+            if (skipped > 0L) {
+                rem -= skipped
+            } else {
+                val want = rem.coerceAtMost(sink.size.toLong()).toInt()
+                val n = input.read(sink, 0, want)
+                if (n <= 0) throw IllegalArgumentException("Unexpected EOF while seeking to offset $bytesToSkip")
+                rem -= n
+            }
+        }
+    }
+
+    private class ChunkReader(
+        private val source: ByteSource,
+        private val budget: AllocationBudget,
+    ) {
+        private val scratch = ByteArray(8)
         var littleEndian: Boolean = true
         var intSize: Int = 4
         var sizeTSize: Int = 4
@@ -528,36 +780,53 @@ object LuaBytecodeParser {
         var numberSize: Int = 8
         var headerVersion: String = "unknown"
 
-        private fun require(n: Int) {
-            if (n < 0 || n > data.size - pos) {
+        val pos: Long get() = source.pos
+
+        fun copyFor(newSource: ByteSource, newBudget: AllocationBudget): ChunkReader =
+            ChunkReader(newSource, newBudget).also {
+                it.littleEndian = littleEndian
+                it.intSize = intSize
+                it.sizeTSize = sizeTSize
+                it.instrSize = instrSize
+                it.integerSize = integerSize
+                it.numberSize = numberSize
+                it.headerVersion = headerVersion
+            }
+
+        fun reserve(label: String, bytes: Long) = budget.reserve(bytes, label)
+
+        private fun require(n: Long) {
+            if (n < 0L || n > source.remaining) {
                 throw IllegalArgumentException(
-                    "Unexpected end of Lua $headerVersion bytecode at offset $pos " +
-                        "(need $n bytes, remaining=${data.size - pos}, size=${data.size}, endian=${if (littleEndian) "LE" else "BE"})"
+                    "Unexpected end of Lua $headerVersion bytecode at offset ${source.pos} " +
+                        "(need $n bytes, remaining=${source.remaining}, size=${source.totalSize}, endian=${if (littleEndian) "LE" else "BE"})"
                 )
             }
         }
 
-        fun skip(n: Int) {
-            require(n)
-            pos += n
+        fun readU8(): Int {
+            require(1L)
+            return source.readU8()
         }
 
-        fun readU8(): Int {
-            require(1)
-            return data[pos++].toInt() and 0xFF
+        fun readInto(dest: ByteArray, length: Int) {
+            require(length.toLong())
+            source.readInto(dest, 0, length)
         }
 
         fun readBytes(n: Int): ByteArray {
-            require(n)
-            return data.copyOfRange(pos, pos + n).also { pos += n }
+            require(n.toLong())
+            if (n == 0) return ByteArray(0)
+            budget.reserve(n.toLong(), "byteBlock")
+            return ByteArray(n).also { source.readInto(it, 0, n) }
         }
 
         fun readInt(): Int = readSizedLong(intSize).toInt()
 
         fun readCount(label: String, itemSize: Int = 0): Int {
-            val fieldOffset = pos
+            val fieldOffset = source.pos
             val rawVal = readSizedLong(intSize)
-            val remaining = (data.size - pos).toLong()
+            val remaining = source.remaining
             val exceedsFile = itemSize > 0 && rawVal > 0L && rawVal > (remaining / itemSize.toLong())
             if (rawVal < 0L || rawVal > MAX_COUNT || exceedsFile) {
                 val hex = java.lang.Long.toUnsignedString(rawVal, 16).uppercase()
@@ -565,10 +834,23 @@ object LuaBytecodeParser {
                     "Invalid Lua $label count: $rawVal (0x$hex) at offset $fieldOffset " +
                         "[Lua $headerVersion, endian=${if (littleEndian) "LE" else "BE"}, " +
                         "int=${intSize}B, size_t=${sizeTSize}B, instr=${instrSize}B, " +
-                        "remaining=${remaining}B, fileSize=${data.size}B]"
+                        "remaining=${remaining}B, fileSize=${source.totalSize}B]"
                 )
             }
             return rawVal.toInt()
+        }
+
+        fun readVarCount(label: String, itemSize: Int = 0): Int {
+            val fieldOffset = source.pos
+            val count = readVarInt(label)
+            val remaining = source.remaining
+            if (itemSize > 0 && count.toLong() > (remaining / itemSize.toLong())) {
+                throw IllegalArgumentException(
+                    "Invalid Lua 5.4 $label count: $count at offset $fieldOffset " +
+                        "(remaining=${remaining}B, fileSize=${source.totalSize}B)"
+                )
+            }
+            return count
         }
 
         fun readSizeT(): Long = readSizedLong(sizeTSize)
@@ -576,26 +858,26 @@ object LuaBytecodeParser {
         fun readLuaInt(): Long = readSizedLong(integerSize)
 
         private fun readSizedLong(size: Int): Long {
-            require(size)
+            require(size.toLong())
+            source.readInto(scratch, 0, size)
             var result = 0L
             if (littleEndian) {
                 for (i in 0 until size) {
-                    result = result or ((data[pos + i].toLong() and 0xFFL) shl (8 * i))
+                    result = result or ((scratch[i].toLong() and 0xFFL) shl (8 * i))
                 }
             } else {
                 for (i in 0 until size) {
-                    result = (result shl 8) or (data[pos + i].toLong() and 0xFFL)
+                    result = (result shl 8) or (scratch[i].toLong() and 0xFFL)
                 }
             }
-            pos += size
             return if (size == 4) result.toInt().toLong() else result
         }
 
         fun readNumber(): Double {
-            require(numberSize)
+            require(numberSize.toLong())
+            source.readInto(scratch, 0, numberSize)
             val order = if (littleEndian) ByteOrder.LITTLE_ENDIAN else ByteOrder.BIG_ENDIAN
-            val buf = ByteBuffer.wrap(data, pos, numberSize).order(order)
-            pos += numberSize
+            val buf = ByteBuffer.wrap(scratch, 0, numberSize).order(order)
             return when (numberSize) {
                 4 -> buf.float.toDouble()
                 8 -> buf.double
@@ -618,17 +900,45 @@ object LuaBytecodeParser {
             return x.toInt()
         }
 
-        fun readCodeArray(count: Int): IntArray = IntArray(count) { readSizedLong(instrSize).toInt() }
+        fun readCodeArray(count: Int): IntArray {
+            budget.reserve(count * 4L, "code")
+            return IntArray(count) { readSizedLong(instrSize).toInt() }
+        }
 
-        fun readIntArray(count: Int): IntArray = IntArray(count) { readInt() }
+        fun readIntArray(count: Int): IntArray {
+            budget.reserve(count * 4L, "lineInfo")
+            return IntArray(count) { readInt() }
+        }
+
+        private fun decodeBoundedString(byteLen: Int, label: String): String {
+            if (byteLen == 0) return ""
+            if (byteLen < 0 || byteLen > MAX_STRING_BYTES || byteLen.toLong() > source.remaining) {
+                throw IllegalArgumentException("Invalid $label length: $byteLen (remaining=${source.remaining}B)")
+            }
+            // Account for raw byte buffer plus decoded UTF-8 String overhead.
+            budget.reserve(byteLen.toLong() * 2L, label)
+            val buf = ByteArray(byteLen)
+            source.readInto(buf, 0, byteLen)
+            val end = if (buf.isNotEmpty() && buf[buf.size - 1] == 0.toByte()) buf.size - 1 else buf.size
+            return String(buf, 0, end, Charsets.UTF_8)
+        }
+
+        private fun decodeBoundedRawString(byteLen: Int, label: String): String {
+            if (byteLen == 0) return ""
+            if (byteLen < 0 || byteLen > MAX_STRING_BYTES || byteLen.toLong() > source.remaining) {
+                throw IllegalArgumentException("Invalid $label length: $byteLen (remaining=${source.remaining}B)")
+            }
+            budget.reserve(byteLen.toLong() * 2L, label)
+            val buf = ByteArray(byteLen)
+            source.readInto(buf, 0, byteLen)
+            return String(buf, Charsets.UTF_8)
+        }
 
         fun readString51(): String {
             val size = readSizeT()
             if (size == 0L) return ""
             if (size < 0L || size > MAX_STRING_BYTES) throw IllegalArgumentException("Invalid Lua string length: $size")
-            val bytes = readBytes(size.toInt())
-            val end = if (bytes.isNotEmpty() && bytes.last() == 0.toByte()) bytes.size - 1 else bytes.size
-            return String(bytes, 0, end, Charsets.UTF_8)
+            return decodeBoundedString(size.toInt(), "string51")
         }
 
         fun readString53(): String {
@@ -639,7 +949,7 @@ object LuaBytecodeParser {
             if (payloadLen < 0L || payloadLen > MAX_STRING_BYTES) {
                 throw IllegalArgumentException("Invalid Lua 5.3 string length: $payloadLen")
             }
-            return String(readBytes(payloadLen.toInt()), Charsets.UTF_8)
+            return decodeBoundedRawString(payloadLen.toInt(), "string53")
         }
 
         fun readString54(): String {
@@ -649,7 +959,7 @@ object LuaBytecodeParser {
             if (payloadLen > MAX_STRING_BYTES) {
                 throw IllegalArgumentException("Invalid Lua 5.4 string length: $payloadLen")
             }
-            return String(readBytes(payloadLen), Charsets.UTF_8)
+            return decodeBoundedRawString(payloadLen, "string54")
         }
     }
 }

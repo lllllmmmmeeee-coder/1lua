@@ -2,14 +2,22 @@ package com.example.tools
 
 import android.util.Log
 import com.example.utils.StorageHelper
+import java.io.BufferedInputStream
+import java.io.BufferedOutputStream
+import java.io.BufferedWriter
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.FileInputStream
 import java.io.IOException
+import java.io.OutputStream
+import java.io.OutputStreamWriter
 import java.lang.reflect.InvocationTargetException
 import java.lang.reflect.Proxy
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.nio.channels.FileChannel
+import java.nio.file.StandardOpenOption
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
@@ -21,20 +29,42 @@ import org.luaj.vm2.compiler.SafeLuaC
 
 /**
  * Full open Lua toolchain combining:
- * - Real compilation to executable Lua 5.2 bytecode via LuaJ (`LuaC` + `DumpState`).
- * - Real verification via LuaJ `LoadState.undump`.
- * - Primary decompilation via the official `unluac.jar` API (`BHeader` + `Decompiler` +
- *   `Output` / `OutputProvider`) — intentionally avoiding `unluac.Main.main()` because
- *   `Main.error()` invokes `System.exit(1)` and would terminate the Android process.
- * - Automatic fallback to the pure-Kotlin `LuaBytecodeParser` + `LuaDecompiler` engine
- *   (Lua 5.1 / 5.2 / 5.3 / 5.4, including tolerant sanitization of protected/decoy jumps)
- *   whenever `app/libs/unluac.jar` is absent or throws on obfuscated chunks.
+ * - Real streaming compilation to executable Lua 5.2 bytecode via LuaJ (`SafeLuaC` + `DumpState`).
+ * - Real streaming verification via LuaJ `LoadState.undump`.
+ * - Primary streaming decompilation via the official `unluac.jar` API (`BHeader` + `Decompiler` +
+ *   `Output` / `OutputProvider`) writing directly to a sibling temp file (never `ByteArrayOutputStream`).
+ *   Intentionally avoids `unluac.Main.main()` because `Main.error()` invokes `System.exit(1)`.
+ * - Automatic streaming fallback to the pure-Kotlin `LuaBytecodeParser.parseStream` +
+ *   `LuaDecompiler.decompile(..., Appendable)` engine (Lua 5.1 / 5.2 / 5.3 / 5.4, including
+ *   register-spill bounds that prevent exponential O(2^N) string expansion).
  */
 object LuaTool {
     private const val TAG = "LuaTool"
     const val ENGINE_TEXT = "text"
     const val ENGINE_UNLUAC = "unluac"
     const val ENGINE_FALLBACK = "kotlin-fallback"
+
+    private const val STREAM_BUFFER_BYTES = 64 * 1024
+    private const val MMAP_THRESHOLD_BYTES = 256L * 1024L
+    private const val MAX_OUTPUT_FILE_BYTES = 128L * 1024L * 1024L
+
+    /** Conservative max Lua bytecode file size allowed for reflection-based `unluac.jar`. */
+    fun maxUnluacInputBytes(): Long {
+        val maxMem = Runtime.getRuntime().maxMemory().coerceAtLeast(32L * 1024L * 1024L)
+        return (maxMem * 0.06).toLong().coerceIn(2L * 1024L * 1024L, 12L * 1024L * 1024L)
+    }
+
+    /** Conservative max Lua bytecode file size allowed for streaming Kotlin fallback parsing. */
+    fun maxFallbackInputBytes(): Long {
+        val maxMem = Runtime.getRuntime().maxMemory().coerceAtLeast(32L * 1024L * 1024L)
+        return (maxMem * 0.15).toLong().coerceIn(4L * 1024L * 1024L, 24L * 1024L * 1024L)
+    }
+
+    /** Conservative max Lua source text file size accepted by LuaJ compilation. */
+    fun maxCompileSourceBytes(): Long {
+        val maxMem = Runtime.getRuntime().maxMemory().coerceAtLeast(32L * 1024L * 1024L)
+        return (maxMem * 0.12).toLong().coerceIn(4L * 1024L * 1024L, 16L * 1024L * 1024L)
+    }
 
     data class SingleDecompileOutcome(
         val summary: String,
@@ -88,16 +118,20 @@ object LuaTool {
                         elapsedSeconds = elapsed(startedNs),
                     )
                 )
+                val outFile = File(outputDir, file.name)
                 try {
                     if (!file.isFile || !file.canRead()) {
                         throw IOException("File missing or unreadable")
                     }
-                    val outFile = File(outputDir, file.name)
                     val outcome = decompileSingleFile(file, outFile, tolerant)
                     completed++
                     log("[LUA] ${file.name}: ${outcome.summary}")
                 } catch (ce: CancellationException) {
                     throw ce
+                } catch (oom: OutOfMemoryError) {
+                    failed++
+                    Log.e(TAG, "OOM decompiling ${file.name}", oom)
+                    log("[WARN] ${file.name}: Out of memory (${oom.message ?: "heap limit reached"}); skipped")
                 } catch (e: Exception) {
                     failed++
                     log("[WARN] ${file.name}: ${e.message ?: e.javaClass.simpleName}")
@@ -172,8 +206,6 @@ object LuaTool {
                             elapsedSeconds = elapsed(startedNs),
                         )
                     )
-                    val srcBytes = file.readBytes()
-
                     emit(
                         TaskProgress(
                             current = idx * 100 + 45,
@@ -183,7 +215,13 @@ object LuaTool {
                             elapsedSeconds = elapsed(startedNs),
                         )
                     )
-                    val outcome = compileSingle(srcBytes, "@${file.name}", options)
+                    val outFile = File(outputDir, file.name)
+                    val asmFile = if (options.emitDisassembly) {
+                        File(outputDir, "${file.nameWithoutExtension}.lasm")
+                    } else {
+                        null
+                    }
+                    val stats = compileSingleFile(file, outFile, asmFile, options)
 
                     if (options.verifyBytecode) {
                         emit(
@@ -197,20 +235,9 @@ object LuaTool {
                         )
                     }
 
-                    val outFile = File(outputDir, file.name)
-                    StorageHelper.atomicWriteStream(outFile, ByteArrayInputStream(outcome.bytecode)).getOrThrow()
-
-                    if (options.emitDisassembly && outcome.disassembly != null) {
-                        val asmFile = File(outputDir, "${file.nameWithoutExtension}.lasm")
-                        StorageHelper.atomicWriteStream(
-                            asmFile,
-                            ByteArrayInputStream(outcome.disassembly.toByteArray(Charsets.UTF_8)),
-                        ).getOrThrow()
-                    }
-
                     completed++
-                    val msg = "[LUA] Compiled ${file.name} -> ${outcome.bytecode.size} B " +
-                        "(protos=${outcome.prototypeCount}, instrs=${outcome.instructionCount}, strip=${options.stripDebug}, verified=${outcome.verified})"
+                    val msg = "[LUA] Compiled ${file.name} -> ${stats.bytesWritten} B " +
+                        "(protos=${stats.prototypeCount}, instrs=${stats.instructionCount}, strip=${options.stripDebug}, verified=${stats.verified})"
                     log(msg)
                     emit(
                         TaskProgress(
@@ -224,6 +251,21 @@ object LuaTool {
                     )
                 } catch (ce: CancellationException) {
                     throw ce
+                } catch (oom: OutOfMemoryError) {
+                    failed++
+                    Log.e(TAG, "OOM compiling ${file.name}", oom)
+                    val msg = "[WARN] ${file.name}: Out of memory (${oom.message ?: "heap limit reached"}); skipped"
+                    log(msg)
+                    emit(
+                        TaskProgress(
+                            current = (idx + 1) * 100,
+                            total = totalScale,
+                            stage = "error_file",
+                            fileName = file.name,
+                            logLine = msg,
+                            elapsedSeconds = elapsed(startedNs),
+                        )
+                    )
                 } catch (e: Exception) {
                     failed++
                     val msg = "[WARN] ${file.name}: ${e.message ?: e.javaClass.simpleName}"
@@ -266,8 +308,104 @@ object LuaTool {
         }
     }.flowOn(Dispatchers.IO)
 
+    private data class FileCompileStats(
+        val bytesWritten: Long,
+        val verified: Boolean,
+        val instructionCount: Int,
+        val prototypeCount: Int,
+    )
+
+    private fun compileSingleFile(
+        src: File,
+        dst: File,
+        asmDst: File?,
+        options: LuaCompileOptions,
+    ): FileCompileStats {
+        val srcSize = src.length()
+        if (srcSize == 0L) {
+            throw IllegalArgumentException("Lua source file is empty: ${src.name}")
+        }
+        val maxSrc = maxCompileSourceBytes()
+        if (srcSize > maxSrc) {
+            throw IllegalArgumentException(
+                "Lua source file too large to compile safely (${formatMb(srcSize)} > limit ${formatMb(maxSrc)})"
+            )
+        }
+        val sniff = LuaBytecodeParser.sniffFileHeader(src)
+        if (sniff.isLuaJit) {
+            throw IllegalArgumentException("Input is LuaJIT bytecode, not Lua source text: ${src.name}")
+        }
+        if (sniff.isLuaBytecode) {
+            throw IllegalArgumentException("Input is already compiled Lua bytecode, not source text: ${src.name}")
+        }
+        if (srcSize <= 3L && hasUtf8Bom(sniff.head)) {
+            throw IllegalArgumentException("Lua source file is empty after BOM: ${src.name}")
+        }
+
+        val chunkName = "@${src.name}"
+        val proto = BufferedInputStream(FileInputStream(src), STREAM_BUFFER_BYTES).use { stream ->
+            skipUtf8BomIfPresent(stream)
+            SafeLuaC.compile(stream, chunkName)
+        }
+
+        // Stream compiled bytecode directly to sibling temp file (no ByteArrayOutputStream).
+        StorageHelper.atomicWriteWith(dst) { out ->
+            val bufOut = BufferedOutputStream(out, STREAM_BUFFER_BYTES)
+            DumpState.dump(
+                proto,
+                bufOut,
+                options.stripDebug,
+                DumpState.NUMBER_FORMAT_FLOATS_OR_DOUBLES,
+                /* littleEndian = */ true,
+            )
+            bufOut.flush()
+        }.getOrThrow()
+
+        var verified = false
+        if (options.verifyBytecode) {
+            val reloaded = BufferedInputStream(FileInputStream(dst), STREAM_BUFFER_BYTES).use { stream ->
+                LoadState.undump(stream, chunkName)
+            }
+            val headOk = LuaBytecodeParser.sniffFileHeader(dst).isLuaBytecode
+            verified = reloaded != null && headOk
+            if (!verified) {
+                StorageHelper.safeDelete(dst)
+                throw IllegalStateException("Compiled bytecode verification failed for $chunkName")
+            }
+        }
+
+        var instrCount = proto.code.size
+        var protoCount = 1 + (proto.p?.size ?: 0)
+        val parsed = runCatching {
+            LuaBytecodeParser.parseStream(
+                streamProvider = { BufferedInputStream(FileInputStream(dst), STREAM_BUFFER_BYTES) },
+                totalSize = dst.length(),
+                tolerant = true,
+            )
+        }.getOrNull()
+        if (parsed != null) {
+            instrCount = LuaBytecodeParser.countInstructions(parsed.root)
+            protoCount = LuaBytecodeParser.countProtos(parsed.root)
+            if (asmDst != null) {
+                StorageHelper.atomicWriteWith(asmDst) { out ->
+                    val writer = BufferedWriter(OutputStreamWriter(out, Charsets.UTF_8), STREAM_BUFFER_BYTES)
+                    LuaDecompiler.disassemble(parsed, src.name, writer)
+                    writer.flush()
+                }.getOrThrow()
+            }
+        }
+
+        return FileCompileStats(
+            bytesWritten = dst.length(),
+            verified = verified,
+            instructionCount = instrCount,
+            prototypeCount = protoCount,
+        )
+    }
+
     /**
-     * Compile Lua source text into genuine executable Lua 5.2 binary bytecode using LuaJ (`LuaC` + `DumpState`).
+     * Compile in-memory Lua source text into genuine executable Lua 5.2 binary bytecode using
+     * LuaJ (`SafeLuaC` + `DumpState`). Intended for small scripts and unit tests.
      */
     fun compileSingle(
         sourceBytes: ByteArray,
@@ -334,32 +472,44 @@ object LuaTool {
     ): ByteArray = compileSingle(sourceBytes, chunkName, options).bytecode
 
     /**
-     * Decompile a Lua 5.1 / 5.2 / 5.3 / 5.4 binary chunk (or pass through plain text Lua source).
+     * Decompile a Lua 5.1 / 5.2 / 5.3 / 5.4 binary chunk (or stream-copy plain text Lua source)
+     * without loading the full file into memory.
+     *
      * Strategy:
-     * 1. Try official `unluac.jar` (`BHeader` + `Decompiler`) when bundled in `app/libs/unluac.jar`.
-     * 2. Fall back to pure-Kotlin `LuaBytecodeParser` + `LuaDecompiler` if `unluac.jar` is unavailable
-     *    or throws on non-standard / obfuscated bytecode (when `tolerant == true`).
-     * Uses atomic writes so `src == dst` never truncates the input file.
+     * 1. Sniff only the first 4 KB to reject LuaJIT / unrecognized binary blobs or stream-copy text.
+     * 2. Try official `unluac.jar` streaming directly to a sibling temp file when within safe RAM limit.
+     * 3. Fall back to streaming pure-Kotlin `LuaBytecodeParser.parseStream` + `LuaDecompiler.decompile`
+     *    writing straight to a sibling temp file with bounded register expressions.
      */
-    fun decompileSingleFile(src: File, dst: File, tolerant: Boolean): SingleDecompileOutcome {
+    fun decompileSingleFile(
+        src: File,
+        dst: File,
+        tolerant: Boolean,
+        maxUnluacBytes: Long = maxUnluacInputBytes(),
+        maxFallbackBytes: Long = maxFallbackInputBytes(),
+        maxParseBudgetBytes: Long = LuaBytecodeParser.defaultBudgetBytes(),
+    ): SingleDecompileOutcome {
         if (!src.isFile || !src.canRead()) {
             throw IOException("Cannot read Lua file: ${src.absolutePath}")
         }
-        val raw = src.readBytes()
-        if (LuaBytecodeParser.isLuaJitBytecode(raw)) {
+        val fileSize = src.length()
+        val sniff = LuaBytecodeParser.sniffFileHeader(src)
+        if (sniff.isLuaJit) {
             throw UnsupportedOperationException(
                 "LuaJIT bytecode (\\x1bLJ) is not supported (supported: Lua 5.1, 5.2, 5.3, 5.4)"
             )
         }
-        if (!isLuaBytecode(raw)) {
-            if (LuaBytecodeParser.isLikelyBinaryNonLua(raw)) {
+        if (!sniff.isLuaBytecode) {
+            if (sniff.isBinaryNonLua) {
                 throw IllegalArgumentException(
-                    "Unrecognized binary file (${raw.size} B): not valid Lua 5.1-5.4 bytecode or UTF-8 Lua source"
+                    "Unrecognized binary file ($fileSize B): not valid Lua 5.1-5.4 bytecode or UTF-8 Lua source"
                 )
             }
-            StorageHelper.atomicWriteStream(dst, ByteArrayInputStream(raw)).getOrThrow()
+            BufferedInputStream(FileInputStream(src), STREAM_BUFFER_BYTES).use { stream ->
+                StorageHelper.atomicWriteStream(dst, stream, bufferSize = STREAM_BUFFER_BYTES).getOrThrow()
+            }
             return SingleDecompileOutcome(
-                summary = "Plain text Lua source copied (${raw.size} B)",
+                summary = "Plain text Lua source copied ($fileSize B)",
                 version = "text",
                 usedTolerant = false,
                 sanitizedJumps = 0,
@@ -368,44 +518,69 @@ object LuaTool {
             )
         }
 
-        val versionLabel = if (raw.size >= 5) {
-            val verByte = raw[4].toInt() and 0xFF
-            "${verByte ushr 4}.${verByte and 0x0F}"
-        } else {
-            "unknown"
-        }
-
+        val versionLabel = sniff.versionLabel
         var unluacFailure: Throwable? = null
         if (UnluacRunner.isAvailable) {
-            try {
-                val outputBytes = UnluacRunner.decompile(raw)
-                StorageHelper.atomicWriteStream(dst, ByteArrayInputStream(outputBytes)).getOrThrow()
-                return SingleDecompileOutcome(
-                    summary = "unluac Lua $versionLabel -> ${outputBytes.size} B",
-                    version = versionLabel,
-                    usedTolerant = false,
-                    sanitizedJumps = 0,
-                    decoyMarkersFound = 0,
-                    engine = ENGINE_UNLUAC,
-                )
-            } catch (ce: CancellationException) {
-                throw ce
-            } catch (err: Throwable) {
-                unluacFailure = err
-                Log.w(TAG, "unluac failed for ${src.name}: ${err.message}; fallback allowed=$tolerant")
+            if (fileSize <= maxUnluacBytes) {
+                try {
+                    val written = UnluacRunner.decompileToFile(
+                        src = src,
+                        dst = dst,
+                        maxOutputBytes = MAX_OUTPUT_FILE_BYTES,
+                    )
+                    return SingleDecompileOutcome(
+                        summary = "unluac Lua $versionLabel -> $written B",
+                        version = versionLabel,
+                        usedTolerant = false,
+                        sanitizedJumps = 0,
+                        decoyMarkersFound = 0,
+                        engine = ENGINE_UNLUAC,
+                    )
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (err: Throwable) {
+                    unluacFailure = err
+                    Log.w(TAG, "unluac failed for ${src.name}: ${err.message}; fallback allowed=$tolerant")
+                    if (!tolerant) {
+                        throw IllegalStateException(
+                            "unluac failed for ${src.name}: ${err.message ?: err.javaClass.simpleName}",
+                            err,
+                        )
+                    }
+                }
+            } else {
+                val msg = "File too large for unluac (${formatMb(fileSize)} > safe limit ${formatMb(maxUnluacBytes)})"
+                unluacFailure = IllegalStateException(msg)
+                Log.w(TAG, "$msg; fallback allowed=$tolerant")
                 if (!tolerant) {
-                    throw IllegalStateException("unluac failed for ${src.name}: ${err.message ?: err.javaClass.simpleName}", err)
+                    throw unluacFailure
                 }
             }
         }
 
+        if (fileSize > maxFallbackBytes) {
+            throw IllegalArgumentException(
+                "Lua bytecode file too large to decompile safely (${formatMb(fileSize)} > limit ${formatMb(maxFallbackBytes)})"
+            )
+        }
+
         var usedTolerant = unluacFailure != null
         val chunk = try {
-            LuaBytecodeParser.parse(raw, tolerant = false)
+            LuaBytecodeParser.parseStream(
+                streamProvider = { BufferedInputStream(FileInputStream(src), STREAM_BUFFER_BYTES) },
+                totalSize = fileSize,
+                tolerant = false,
+                maxBudgetBytes = maxParseBudgetBytes,
+            )
         } catch (strictErr: Exception) {
             if (!tolerant) throw strictErr
             usedTolerant = true
-            LuaBytecodeParser.parse(raw, tolerant = true)
+            LuaBytecodeParser.parseStream(
+                streamProvider = { BufferedInputStream(FileInputStream(src), STREAM_BUFFER_BYTES) },
+                totalSize = fileSize,
+                tolerant = true,
+                maxBudgetBytes = maxParseBudgetBytes,
+            )
         }
 
         val (sanitizedJumps, decoyCount) = LuaBytecodeParser.sanitizeProtectedControlFlow(chunk.root)
@@ -416,21 +591,27 @@ object LuaTool {
             usedTolerant = true
         }
 
-        val listing = LuaDecompiler.decompile(chunk, src.name)
-        val outputBytes = listing.toByteArray(Charsets.UTF_8)
-        StorageHelper.atomicWriteStream(dst, ByteArrayInputStream(outputBytes)).getOrThrow()
+        val instrCount = LuaBytecodeParser.countInstructions(chunk.root)
+        val version = chunk.header.versionString
 
+        StorageHelper.atomicWriteWith(dst) { out ->
+            val writer = BufferedWriter(OutputStreamWriter(out, Charsets.UTF_8), STREAM_BUFFER_BYTES)
+            LuaDecompiler.decompile(chunk, src.name, writer)
+            writer.flush()
+        }.getOrThrow()
+
+        val writtenBytes = dst.length()
         val summary = buildString {
-            append("fallback Lua ${chunk.header.versionString} -> ${outputBytes.size} B")
-            append(" (${LuaBytecodeParser.countInstructions(chunk.root)} instrs")
+            append("fallback Lua ").append(version).append(" -> ").append(writtenBytes).append(" B")
+            append(" (").append(instrCount).append(" instrs")
             if (unluacFailure != null) append(", after unluac error")
-            if (sanitizedJumps > 0) append(", sanitizedJumps=$sanitizedJumps")
-            if (decoyCount > 0) append(", decoys=$decoyCount")
+            if (sanitizedJumps > 0) append(", sanitizedJumps=").append(sanitizedJumps)
+            if (decoyCount > 0) append(", decoys=").append(decoyCount)
             append(')')
         }
         return SingleDecompileOutcome(
             summary = summary,
-            version = chunk.header.versionString,
+            version = version,
             usedTolerant = usedTolerant,
             sanitizedJumps = sanitizedJumps,
             decoyMarkersFound = decoyCount,
@@ -439,9 +620,9 @@ object LuaTool {
     }
 
     /**
-     * Reflection adapter for official `unluac.jar` (SourceForge / GitHub releases).
-     * Calls `BHeader` + `Decompiler` + `Output` directly rather than `Main.main()` so
-     * malformed bytecode raises an exception instead of triggering `System.exit(1)`.
+     * Streaming reflection adapter for official `unluac.jar`.
+     * Writes directly to a sibling temp file via [BufferedOutputStream] and a reusable scratch
+     * buffer (zero `ByteArrayOutputStream`, zero `toByteArray()` doubling, zero per-token allocation).
      */
     private object UnluacRunner {
         private val configClass: Class<*>? by lazy { loadClass("unluac.Configuration") }
@@ -451,6 +632,9 @@ object LuaTool {
         private val outputClass: Class<*>? by lazy { loadClass("unluac.decompile.Output") }
         private val outputProviderClass: Class<*>? by lazy { loadClass("unluac.decompile.OutputProvider") }
 
+        private val isWindows: Boolean =
+            System.getProperty("os.name").orEmpty().lowercase().contains("win")
+
         val isAvailable: Boolean
             get() = configClass != null &&
                 bHeaderClass != null &&
@@ -459,7 +643,7 @@ object LuaTool {
                 outputClass != null &&
                 outputProviderClass != null
 
-        fun decompile(bytecode: ByteArray): ByteArray {
+        fun decompileToFile(src: File, dst: File, maxOutputBytes: Long): Long {
             val attempts = listOf(
                 UnluacMode(useLuaj = false, noDebug = false),
                 UnluacMode(useLuaj = true, noDebug = false),
@@ -468,8 +652,10 @@ object LuaTool {
             var lastError: Throwable? = null
             for (mode in attempts) {
                 try {
-                    val result = runOnce(bytecode, mode)
-                    if (result.isNotEmpty()) return result
+                    val bytes = runOnceToFile(src, dst, mode, maxOutputBytes)
+                    if (bytes > 0L) return bytes
+                } catch (oom: OutOfMemoryError) {
+                    throw oom
                 } catch (t: Throwable) {
                     lastError = unwrap(t)
                 }
@@ -482,7 +668,37 @@ object LuaTool {
 
         private data class UnluacMode(val useLuaj: Boolean, val noDebug: Boolean)
 
-        private fun runOnce(bytecode: ByteArray, mode: UnluacMode): ByteArray {
+        private fun openInputBuffer(src: File, dst: File): ByteBuffer {
+            val len = src.length()
+            val sameFile = runCatching { src.canonicalFile == dst.canonicalFile }.getOrDefault(false)
+            if (len > MMAP_THRESHOLD_BYTES && !(isWindows && sameFile)) {
+                try {
+                    FileChannel.open(src.toPath(), StandardOpenOption.READ).use { ch ->
+                        return ch.map(FileChannel.MapMode.READ_ONLY, 0L, len)
+                            .order(ByteOrder.LITTLE_ENDIAN)
+                    }
+                } catch (_: Throwable) {
+                    // Fall back to bounded heap buffer if memory mapping is unsupported.
+                }
+            }
+            val data = ByteArray(len.toInt())
+            FileInputStream(src).use { fis ->
+                var offset = 0
+                while (offset < data.size) {
+                    val n = fis.read(data, offset, data.size - offset)
+                    if (n <= 0) throw IOException("Unexpected EOF reading ${src.name}")
+                    offset += n
+                }
+            }
+            return ByteBuffer.wrap(data).order(ByteOrder.LITTLE_ENDIAN)
+        }
+
+        private fun runOnceToFile(
+            src: File,
+            dst: File,
+            mode: UnluacMode,
+            maxOutputBytes: Long,
+        ): Long {
             val cfgCls = checkNotNull(configClass)
             val hdrCls = checkNotNull(bHeaderClass)
             val fnCls = checkNotNull(lFunctionClass)
@@ -503,7 +719,7 @@ object LuaTool {
                 }
             }
 
-            val buffer = ByteBuffer.wrap(bytecode).order(ByteOrder.LITTLE_ENDIAN)
+            val buffer = openInputBuffer(src, dst)
             val header = hdrCls.getConstructor(ByteBuffer::class.java, cfgCls).newInstance(buffer, config)
             val mainFn = hdrCls.getField("main").get(header)
                 ?: throw IllegalStateException("unluac BHeader.main was null")
@@ -511,40 +727,75 @@ object LuaTool {
             val decompiler = decCls.getConstructor(fnCls).newInstance(mainFn)
             val state = decCls.getMethod("decompile").invoke(decompiler)
 
-            val byteOut = ByteArrayOutputStream(bytecode.size.coerceAtLeast(1024) * 2)
-            val lineSepBytes = "\n".toByteArray(Charsets.UTF_8)
-            val provider = Proxy.newProxyInstance(
-                provCls.classLoader,
-                arrayOf(provCls),
-            ) { proxy, method, args ->
-                when (method.name) {
-                    "print" -> {
-                        val arg = args?.firstOrNull()
-                        when (arg) {
-                            is String -> byteOut.write(arg.toByteArray(Charsets.ISO_8859_1))
-                            is Byte -> byteOut.write(arg.toInt() and 0xFF)
-                        }
-                        null
-                    }
-                    "println" -> {
-                        byteOut.write(lineSepBytes)
-                        null
-                    }
-                    "finish" -> {
-                        byteOut.flush()
-                        null
-                    }
-                    "equals" -> proxy === args?.firstOrNull()
-                    "hashCode" -> System.identityHashCode(proxy)
-                    "toString" -> "RJToolUnluacOutputProvider"
-                    else -> null
-                }
-            }
+            var writtenBytes = 0L
+            StorageHelper.atomicWriteWith(dst) { rawOut ->
+                val bufOut = BufferedOutputStream(rawOut, STREAM_BUFFER_BYTES)
+                val scratch = ByteArray(1024)
 
-            val output = outCls.getConstructor(provCls).newInstance(provider)
-            decCls.getMethod("print", state.javaClass, outCls).invoke(decompiler, state, output)
-            outCls.getMethod("finish").invoke(output)
-            return byteOut.toByteArray()
+                fun checkLimit(add: Long) {
+                    if (maxOutputBytes > 0L && writtenBytes > maxOutputBytes - add) {
+                        throw IllegalStateException(
+                            "unluac output exceeded safety limit ($maxOutputBytes bytes)"
+                        )
+                    }
+                    writtenBytes += add
+                }
+
+                fun writeLatin1(text: String) {
+                    val len = text.length
+                    checkLimit(len.toLong())
+                    var i = 0
+                    while (i < len) {
+                        val chunk = (len - i).coerceAtMost(scratch.size)
+                        for (j in 0 until chunk) {
+                            scratch[j] = (text[i + j].code and 0xFF).toByte()
+                        }
+                        bufOut.write(scratch, 0, chunk)
+                        i += chunk
+                    }
+                }
+
+                val provider = Proxy.newProxyInstance(
+                    provCls.classLoader,
+                    arrayOf(provCls),
+                ) { proxy, method, args ->
+                    when (method.name) {
+                        "print" -> {
+                            when (val arg = args?.firstOrNull()) {
+                                is String -> writeLatin1(arg)
+                                is Byte -> {
+                                    checkLimit(1L)
+                                    bufOut.write(arg.toInt() and 0xFF)
+                                }
+                            }
+                            null
+                        }
+                        "println" -> {
+                            checkLimit(1L)
+                            bufOut.write('\n'.code)
+                            null
+                        }
+                        "finish" -> {
+                            bufOut.flush()
+                            null
+                        }
+                        "equals" -> proxy === args?.firstOrNull()
+                        "hashCode" -> System.identityHashCode(proxy)
+                        "toString" -> "RJToolUnluacOutputProvider"
+                        else -> null
+                    }
+                }
+
+                val output = outCls.getConstructor(provCls).newInstance(provider)
+                decCls.getMethod("print", state.javaClass, outCls).invoke(decompiler, state, output)
+                outCls.getMethod("finish").invoke(output)
+                bufOut.flush()
+                if (writtenBytes <= 0L) {
+                    throw IllegalStateException("unluac returned empty output")
+                }
+            }.getOrThrow()
+
+            return writtenBytes
         }
 
         private fun loadClass(name: String): Class<*>? = try {
@@ -567,16 +818,26 @@ object LuaTool {
             result = ToolJsonResult(ok = false, count = count, log = log, message = message),
         )
 
-    private fun stripUtf8Bom(bytes: ByteArray): ByteArray =
-        if (bytes.size >= 3 &&
+    private fun hasUtf8Bom(bytes: ByteArray): Boolean =
+        bytes.size >= 3 &&
             bytes[0] == 0xEF.toByte() &&
             bytes[1] == 0xBB.toByte() &&
             bytes[2] == 0xBF.toByte()
-        ) {
-            bytes.copyOfRange(3, bytes.size)
-        } else {
-            bytes
+
+    private fun skipUtf8BomIfPresent(stream: BufferedInputStream) {
+        stream.mark(3)
+        val b0 = stream.read()
+        val b1 = stream.read()
+        val b2 = stream.read()
+        if (!(b0 == 0xEF && b1 == 0xBB && b2 == 0xBF)) {
+            stream.reset()
         }
+    }
+
+    private fun stripUtf8Bom(bytes: ByteArray): ByteArray =
+        if (hasUtf8Bom(bytes)) bytes.copyOfRange(3, bytes.size) else bytes
+
+    private fun formatMb(bytes: Long): String = "%.1f MB".format(bytes / (1024.0 * 1024.0))
 
     private fun elapsed(startedNs: Long): Double = (System.nanoTime() - startedNs) / 1_000_000_000.0
 }
